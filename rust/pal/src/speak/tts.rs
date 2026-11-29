@@ -12,7 +12,6 @@ use pal_tts::PocketTts;
 
 use crate::speak::fish::{Fish, FishConfig};
 use crate::speak::leveler::Leveler;
-use crate::speak::voice_filter::VoiceFilter;
 use crate::think::language::Language;
 use crate::transport::{Report, Spoken};
 use crate::{Error, Result};
@@ -128,15 +127,13 @@ impl PocketSpeaker {
         let (g, c) = (generation.clone(), cut.clone());
         std::thread::spawn(move || {
             let mut leveler = Leveler::default();
-            let mut filter = VoiceFilter::new(rate);
             let mut fish = fish.map(Fish::new);
             for (gen_of_text, turn, text) in rx {
                 if gen_of_text == g.load(Ordering::SeqCst) {
                     c.store(false, Ordering::SeqCst);
                     let _ = audio_tx.send(Audio::Begin(gen_of_text, turn));
                     let audio_tx = audio_tx.clone();
-                    let mut play =
-                        |pcm: &[f32]| audio_tx.send(Audio::Chunk(gen_of_text, leveler.apply(&filter.apply(pcm))));
+                    let mut play = |pcm: &[f32]| audio_tx.send(Audio::Chunk(gen_of_text, leveler.apply(pcm)));
                     if !fish.as_mut().is_some_and(|fish| fish.say(&text, rate, &c, &mut play)) {
                         let result = tts.synthesize(&text, &c, &mut |pcm| play(pcm).map_err(Into::into));
                         if let Err(e) = result {

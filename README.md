@@ -4,6 +4,10 @@ Pal is a local voice companion written in Rust and running in Godot on macOS and
 character as KITT (**K**inda **I**ntelligent, **T**otally **T**hirsty), with a voice. By default everything runs on
 the device: no cloud and no account. Only the optional servers you set up yourself (an LLM server, Fish Audio) receive data.
 
+**Fully offline, on a mid-range phone.** Speech recognition, turn detection, the language model and the voice all run
+locally, in real time, on a phone with 6 GB of RAM (tested on a Pixel 6a). Once the models are downloaded on the first
+start, Pal needs no internet connection at all.
+
 > **Disclaimer:** Pal is a private hobby project and not an official product. It is not affiliated with, endorsed by or
 > sponsored by Fish Audio, Kyutai, or the owners of Knight Rider or KITT. All names and trademarks belong to their
 > owners. The software comes without warranty; you are responsible for how you use it and for the voices you choose.
