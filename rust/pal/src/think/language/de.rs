@@ -39,8 +39,7 @@ Gib einen kurzen, witzigen Kommentar genau zu dem Gesagten ab.",
     ],
     pronunciations: &[
         ("Michael", "Maikel"),
-        ("KITT", "Kit"),
-        ("Kitt", "Kit"),
+        ("KITT", "Kidt"),
         ("Kinda Intelligent, Totally Thirsty", "Kainda Intellidschent, Toutelli Sörsti"),
     ],
     numbers: Numbers {

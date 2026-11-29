@@ -4,7 +4,7 @@
 //! handlers::speak   tokens → sentences (sentences.rs);
 //!                   holds a reply until released, pauses on barge-in;
 //!                   digits → words (numbers.rs) → tts::PocketSpeaker::say
-//!                        thread: Fish Audio (optional, fish.rs) or Pocket TTS → voice_filter → leveler
+//!                        thread: Fish Audio (optional, fish.rs) or Pocket TTS → leveler
 //!                        thread: playback.rs → loudspeaker, echo reference for hear::echo
 //! ```
 //!
@@ -18,4 +18,3 @@ pub mod playback;
 pub mod sentences;
 pub mod tts;
 pub mod voice_file;
-pub mod voice_filter;

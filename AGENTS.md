@@ -130,7 +130,7 @@ thread looks every 20 ms and reports to `pal.inbox`: `Spoken::Audible { turn, at
 (`at` exact from the output callback; the first one ends the turn's timing) and `Spoken::Quiet` when the voice is
 silent (`speaking` = `MicLink::output_active`).
 Weights are quantized to q8_0 at load (`pal-tts/src/lib.rs`, `type Backend`): 2.4× faster than f32 on the Mac.
-`numbers.rs` writes digits as words (number words per language in `think/language/`), `leveler.rs` evens out loudness, `voice_filter.rs` adds KITT's speaker sound.
+`numbers.rs` writes digits as words (number words per language in `think/language/`), `leveler.rs` evens out loudness.
 One voice for both languages from the settings (`voice/name`, `Settings.VOICES`; default the first voice of one's own, else `juergen`), loaded from the active language's file; a voice of one's own missing in that language gives way to the default. `downloader.rs` lists the same voices.
 Optional Fish Audio (`speak/fish.rs`, `AgentConfig.fish`), off until chosen as voice source (`voice/source`) in the settings: the user's own key, voice ID and model from the settings,
 never an environment variable and never a prefilled voice ID. It replaces only the generation; Pocket stays loaded and

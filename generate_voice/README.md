@@ -59,6 +59,14 @@ Switches as environment variables:
 | `INSTALL=1` | copy the voice into Pal's models folder (`PAL_MODELS`, else `../models`) |
 | `PUSH=1` | copy the voice to the Android device over `adb` |
 
+## michael_filtered
+
+`./michael_filtered.sh` makes an English voice closer to KITT's dashboard speaker: it fetches Kyutai's recording of
+the built-in voice `michael` (VCTK speaker p360, CC BY 4.0), raises it by two semitones, puts a narrow band-pass and
+a metallic comb on it and clones that. For German it takes Kyutai's German `michael` unchanged, so the voice
+doesn't fall back to another one there. Pal itself filters no voice. The same switches as above apply, e.g.
+`INSTALL=1 ./michael_filtered.sh`. Like every generated voice, it stays local.
+
 ## Using it in Pal
 
 Pal looks for voices of one's own in
