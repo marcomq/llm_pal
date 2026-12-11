@@ -225,6 +225,11 @@ impl Persona {
             .find_map(|s| clause.strip_prefix(s).filter(|rest| !rest.starts_with(char::is_alphanumeric)))
     }
 
+    /// Said once Pal listens, with the user's name.
+    pub fn greeting(&self) -> String {
+        self.named(self.language.profile().greeting)
+    }
+
     fn named(&self, text: &str) -> String {
         text.replace(DEFAULT_NAME, &self.name)
     }

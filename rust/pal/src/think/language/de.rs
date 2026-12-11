@@ -6,6 +6,7 @@ pub(super) const PROFILE: Profile = Profile {
     code: "de",
     pocket_model: "german",
     warm_up: "Hallo.",
+    greeting: "Hallo Michael.",
     tag_rule: "Was du hörst, kommt aus einer Spracherkennung und kann falsch erkannte Wörter oder Satzzeichen enthalten. \
 Lies es wie Lautschrift: Ergibt ein Wort keinen Sinn, nimm das ähnlich klingende, das passt, und erwähne den Fehler nicht. \
 Verstehst du gar nichts, frag kurz nach. \

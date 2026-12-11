@@ -16,7 +16,7 @@ use super::unfinished::UNFINISHED_WAIT;
 use super::*;
 use crate::hear::event::Features;
 use crate::think::persona::DEFAULT_NAME;
-use crate::transport::{LLM_IN, LlmRequest, SPEECH, ToSpeaker};
+use crate::transport::{End, LLM_IN, LlmRequest, SPEECH, ToSpeaker, Token};
 
 /// The topics are process-wide, so the tests take turns, `perf.rs` too: each turn starts on empty topics.
 pub(super) fn take_turn() -> (MutexGuard<'static, ()>, &'static Runtime) {
@@ -382,4 +382,24 @@ fn while_prefilling_speech_is_dropped_and_a_failure_ends_it() {
     nothing(&t.llm);
     let failed = Spoken::Failed { turn: String::new(), error: "no model".into() };
     assert!(matches!(c.handle(Some(Input::Spoken(failed))), Err(Error::Llm(_))));
+}
+
+#[test]
+fn pal_greets_once_it_listens_without_keeping_it_in_the_history() {
+    let t = topics();
+    let (mut c, events) = pal(&t, false);
+    let context = c.persona.context().len();
+    c.phase = Phase::Prefilling { since: Instant::now(), live_by: Some(Instant::now()) };
+    c.handle(None).unwrap();
+    assert!(matches!(c.phase, Phase::Listening));
+    let greeting = Token::from_message(&next(&t.speech));
+    assert_eq!((greeting.turn.as_str(), greeting.text.as_str()), ("turn-0", "Hallo Michael, ich bin bereit."));
+    assert_eq!(Token::from_message(&next(&t.speech)).end, Some(End::Complete));
+    let events: Vec<_> = events.try_iter().collect();
+    assert!(
+        matches!(&events[..], [AgentEvent::Ready { .. }, AgentEvent::Said(s)] if s == &greeting.text),
+        "{events:?}"
+    );
+    assert_eq!(c.persona.context().len(), context);
+    nothing(&t.llm);
 }

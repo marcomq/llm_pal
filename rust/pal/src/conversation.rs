@@ -4,7 +4,7 @@
 //!
 //! ```text
 //!   Phase        input                    →
-//!   Prefilling   Prefilled, then mic live   Listening → AgentEvent::Ready (at the latest after LIVE_TIMEOUT)
+//!   Prefilling   Prefilled, then mic live   Listening → AgentEvent::Ready, greeting (at the latest after LIVE_TIMEOUT)
 //!   Listening    speech (cue → turn)        Replying, or Unfinished                conversation/turn.rs
 //!   Unfinished   speech starts or goes on   Listening, the audio kept in `carry`   conversation/unfinished.rs
 //!                UNFINISHED_WAIT passed     answered → Replying                    conversation/answer.rs
@@ -127,7 +127,17 @@ impl Conversation {
             eprintln!("llm_pal: no sound from '{}' yet", self.mic.device());
         }
         self.send(AgentEvent::Ready { device: self.mic.device().to_string() });
+        self.greet();
         Phase::Listening
+    }
+
+    /// Says that Pal listens, as turn 0, outside the history: words after a barge-in stop it like a reply.
+    fn greet(&mut self) {
+        let greeting = self.persona.greeting();
+        match self.transport.canned(&format!("turn-{}", self.turns), &greeting, false) {
+            Ok(()) => self.send(AgentEvent::Said(greeting)),
+            Err(e) => eprintln!("llm_pal: {e}"),
+        }
     }
 
     /// No turn runs: an input that asks for an answer starts one.
