@@ -89,14 +89,14 @@ impl Event {
     }
 
     pub fn from_message(msg: &CanonicalMessage) -> Option<Self> {
-        let get = |key: &str| msg.metadata.get(key);
+        let get = |key: &str| msg.get_metadata(key);
         let at_ms = || get(AT_MS)?.parse().ok();
         let segment = || {
             let mut seg: Segment = serde_json::from_str(get(SEGMENT)?).ok()?;
             seg.pcm = msg.payload.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
             Some(seg)
         };
-        Some(match get(EVENT)?.as_str() {
+        Some(match get(EVENT)? {
             "speech_start" => Event::SpeechStart { at_ms: at_ms()? },
             "barge_in" => Event::BargeIn { at_ms: at_ms()? },
             "pause" => Event::Pause(segment()?),

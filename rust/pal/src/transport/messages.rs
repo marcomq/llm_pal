@@ -28,7 +28,7 @@ const STREAM_END: &str = "mqb.stream.end";
 const STREAM_STATUS: &str = "mqb.stream.status";
 
 fn meta<'a>(msg: &'a CanonicalMessage, key: &str) -> &'a str {
-    msg.metadata.get(key).map_or("", String::as_str)
+    msg.get_metadata(key).unwrap_or("")
 }
 
 /// The turn of a data or control message; empty for a message of no turn, such as a prefill.
@@ -223,7 +223,7 @@ impl Input {
     }
 
     pub fn from_message(msg: &CanonicalMessage) -> Option<Self> {
-        if msg.metadata.contains_key(EVENT) {
+        if msg.has_metadata(EVENT) {
             return Event::from_message(msg).map(Input::Event);
         }
         let turn = || meta(msg, TURN).to_string();
@@ -362,7 +362,7 @@ mod tests {
         for what in [ToSpeaker::Release, ToSpeaker::Piece(Token::piece("t2", 0, "Hallo."))] {
             let msg = what.to_message("t2");
             let control = what == ToSpeaker::Release;
-            assert_eq!(msg.metadata.contains_key(CORRELATION_ID), !control, "a cancel skips data only");
+            assert_eq!(msg.has_metadata(CORRELATION_ID), !control, "a cancel skips data only");
             assert_eq!(ToSpeaker::from_message(&msg), Some(("t2".into(), what)));
         }
     }
