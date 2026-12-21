@@ -94,7 +94,7 @@ impl Conversation {
             _ => {}
         }
         self.carry = None;
-        if self.barge.take().is_some() || self.speaking() {
+        if self.barge.take().is_some() || self.speaking() || self.greeting {
             self.interrupt_last_reply();
         }
         if let Some(party) = &mut self.party {

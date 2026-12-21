@@ -2155,9 +2155,9 @@ checksum = "1fafa6961cabd9c63bcd77a45d7e3b7f3b552b70417831fb0f56db717e72407e"
 
 [[package]]
 name = "mq-bridge"
-version = "2.0.0"
+version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f41a1436ab28612c5d2b5654199e0ed69fc8cdc67ff79e864f97a80cb31c5cdd"
+checksum = "6051543b0b2ffa96efcedf7447e2773508529f0a07283f9b0468f2f6cc4516ab"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -2193,6 +2193,8 @@ dependencies = [
 [[package]]
 name = "mq-bridge-onnx"
 version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b858f9fa4c2d15790e12c7098e096b59be2eef5d442a998ef33b607afaf10504"
 dependencies = [
  "anyhow",
  "async-trait",

@@ -393,13 +393,40 @@ fn pal_greets_once_it_listens_without_keeping_it_in_the_history() {
     c.handle(None).unwrap();
     assert!(matches!(c.phase, Phase::Listening));
     let greeting = Token::from_message(&next(&t.speech));
-    assert_eq!((greeting.turn.as_str(), greeting.text.as_str()), ("turn-0", "Hallo Michael, ich bin bereit."));
+    assert_eq!((greeting.turn.as_str(), greeting.text.as_str()), ("turn-0", "Hallo Michael."));
     assert_eq!(Token::from_message(&next(&t.speech)).end, Some(End::Complete));
-    let events: Vec<_> = events.try_iter().collect();
-    assert!(
-        matches!(&events[..], [AgentEvent::Ready { .. }, AgentEvent::Said(s)] if s == &greeting.text),
-        "{events:?}"
-    );
+    assert!(matches!(events.try_recv(), Ok(AgentEvent::Ready { .. })));
+    assert!(events.try_recv().is_err(), "not said before the speech route took it");
+    report(&mut c, Spoken::Said { turn: "turn-0".into(), text: greeting.text.clone(), at: Instant::now() });
+    assert!(matches!(events.try_recv(), Ok(AgentEvent::Said(s)) if s == greeting.text));
+    report(&mut c, Spoken::Quiet);
+    assert!(!c.greeting);
     assert_eq!(c.persona.context().len(), context);
     nothing(&t.llm);
+}
+
+#[test]
+fn a_typed_line_stops_a_greeting_that_is_not_audible_yet() {
+    let t = topics();
+    let (mut c, events) = pal(&t, false);
+    c.greet();
+    next(&t.speech);
+    next(&t.speech);
+    c.handle(Some(Input::Typed(QUESTION.into()))).unwrap();
+    assert_eq!(to_speaker(&t.speech), ("turn-0".into(), ToSpeaker::Stop));
+    assert_eq!(reply_of(next(&t.llm)), "turn-1");
+    assert!(!c.greeting);
+    report(&mut c, Spoken::Said { turn: "turn-0".into(), text: "Hallo Michael.".into(), at: Instant::now() });
+    assert!(!events.try_iter().any(|e| matches!(e, AgentEvent::Said(_))), "a late report of the stopped greeting");
+}
+
+#[test]
+fn a_failed_greeting_is_reported_and_pal_keeps_listening() {
+    let t = topics();
+    let (mut c, events) = pal(&t, false);
+    c.greet();
+    report(&mut c, Spoken::Failed { turn: "turn-0".into(), error: "no voice".into() });
+    assert!(matches!(events.try_recv(), Ok(AgentEvent::ReplyFailed(e)) if e == "no voice"));
+    assert!(!c.greeting);
+    assert!(matches!(c.phase, Phase::Listening));
 }

@@ -96,7 +96,7 @@ Topics, routes and reports: the diagram at the top of `transport.rs`. What it do
 - The memory topics live as long as the process: `transport::deploy` empties them, so a restarted agent doesn't read
   what the stopped one left.
 - STT is a `Caller` on an endpoint, not a route; `pal_mic` is a custom input endpoint, usable in any route.
-- mq-bridge `1.7.0` from crates.io (any 1.x ≥ 1.7.0; also used by mq-bridge-onnx). Never a local path or git
+- mq-bridge `2.1.0` from crates.io (any 2.x ≥ 2.1.0; also used by mq-bridge-onnx). Never a local path or git
   checkout. Don't change mq-bridge itself. Ideas for later (deferred): `lookup` middleware for
   enrichment, `switch`, embeddings + qdrant.
 - **Upstream candidates** (gaps worked around here; propose to mq-bridge, then simplify Pal):
