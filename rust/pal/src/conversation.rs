@@ -4,7 +4,7 @@
 //!
 //! ```text
 //!   Phase        input                    →
-//!   Prefilling   Prefilled, then mic live   Listening → AgentEvent::Ready (at the latest after LIVE_TIMEOUT)
+//!   Prefilling   Prefilled, then mic live   Listening → AgentEvent::Ready, greeting (at the latest after LIVE_TIMEOUT)
 //!   Listening    speech (cue → turn)        Replying, or Unfinished                conversation/turn.rs
 //!   Unfinished   speech starts or goes on   Listening, the audio kept in `carry`   conversation/unfinished.rs
 //!                UNFINISHED_WAIT passed     answered → Replying                    conversation/answer.rs
@@ -65,9 +65,19 @@ impl Conversation {
             Some(Input::Spoken(Spoken::Audible { turn, at })) => self.audible(turn, *at),
             Some(Input::Spoken(Spoken::Quiet)) => {
                 self.mic.output_active.store(false, Ordering::Relaxed);
+                self.greeting = false;
                 if let Some(party) = &mut self.party {
                     party.voice_ended();
                 }
+            }
+            // No `Phase::Replying` follows the greeting, so its reports are passed on here.
+            Some(Input::Spoken(Spoken::Said { turn, text, .. })) if self.greeting && turn == GREETING_TURN => {
+                self.send(AgentEvent::Said(text.clone()));
+            }
+            Some(Input::Spoken(Spoken::Failed { turn, error })) if self.greeting && turn == GREETING_TURN => {
+                eprintln!("llm_pal: {error}");
+                self.greeting = false;
+                self.send(AgentEvent::ReplyFailed(error.clone()));
             }
             _ => {}
         }
@@ -127,7 +137,16 @@ impl Conversation {
             eprintln!("llm_pal: no sound from '{}' yet", self.mic.device());
         }
         self.send(AgentEvent::Ready { device: self.mic.device().to_string() });
+        self.greet();
         Phase::Listening
+    }
+
+    /// Says that Pal listens, as turn 0, outside the history: words after a barge-in stop it like a reply.
+    fn greet(&mut self) {
+        match self.transport.canned(GREETING_TURN, &self.persona.greeting(), false) {
+            Ok(()) => self.greeting = true,
+            Err(e) => eprintln!("llm_pal: {e}"),
+        }
     }
 
     /// No turn runs: an input that asks for an answer starts one.
@@ -170,6 +189,8 @@ struct Conversation {
     /// Speech of an unfinished sentence, put before the next segment.
     carry: Option<Vec<f32>>,
     turns: u64,
+    /// The greeting is queued or plays, until `Spoken::Quiet`: a typed line stops it even before it is audible.
+    greeting: bool,
     timing: Option<Timing>,
     /// Pal's voice is paused for speech during output since then (`None` while it keeps quiet): words stop the
     /// reply, a cough or noise lets it go on.
@@ -204,6 +225,7 @@ impl Conversation {
             pending: None,
             carry: None,
             turns: 0,
+            greeting: false,
             timing: None,
             barge: None,
             last_reply: None,
@@ -285,6 +307,8 @@ fn run(cfg: AgentConfig, shared: Arc<Shared>, events: Sender<AgentEvent>) -> Res
     Ok(())
 }
 
+/// The greeting's turn id, before the first turn.
+const GREETING_TURN: &str = "turn-0";
 const LIVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long closing the app waits for the agent's thread, so a stuck one can't keep the app open.
 const STOP_WAIT: Duration = Duration::from_secs(10);

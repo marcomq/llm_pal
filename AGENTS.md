@@ -54,7 +54,8 @@ conversation and with it the reply routes, the agent's thread stops the input si
 7. **Canned replies** (no LLM): `persona.joke`, `persona.quip`, `persona.pooled` in `persona.rs`. Texts in
    `think/language/` (`kitt_*.txt`, `de.rs`, `en.rs`). `pooled` only matches lines negated
    like the transcript. Quips may use `{time}`, `{weekday}`, `{date}`, `{duration}` (`think/placeholders.rs`, said per
-   language by `Profile.clock`).
+   language by `Profile.clock`). Once Pal listens, it says `Profile.greeting` (`Conversation::greet`) as turn 0,
+   outside the history.
 8. **Enrichment**: `enrich::prompt_line(text, line, language)` in `think/enrich.rs`. Add lookups in
    `facts()`. The result goes only into this turn's prompt, never into the history. It runs before every LLM reply,
    so its time adds directly to `first_sentence_ms`.
@@ -95,7 +96,7 @@ Topics, routes and reports: the diagram at the top of `transport.rs`. What it do
 - The memory topics live as long as the process: `transport::deploy` empties them, so a restarted agent doesn't read
   what the stopped one left.
 - STT is a `Caller` on an endpoint, not a route; `pal_mic` is a custom input endpoint, usable in any route.
-- mq-bridge `1.7.0` from crates.io (any 1.x ≥ 1.7.0; also used by mq-bridge-onnx). Never a local path or git
+- mq-bridge `2.1.0` from crates.io (any 2.x ≥ 2.1.0; also used by mq-bridge-onnx). Never a local path or git
   checkout. Don't change mq-bridge itself. Ideas for later (deferred): `lookup` middleware for
   enrichment, `switch`, embeddings + qdrant.
 - **Upstream candidates** (gaps worked around here; propose to mq-bridge, then simplify Pal):

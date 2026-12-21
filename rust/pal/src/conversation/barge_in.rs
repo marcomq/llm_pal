@@ -39,6 +39,7 @@ impl Conversation {
 
     /// Words after a barge-in: the last reply stops, and the history keeps only what was heard of it.
     pub(super) fn interrupt_last_reply(&mut self) {
+        self.greeting = false;
         let said = self.last_reply.take().unwrap_or_default();
         let turn = format!("turn-{}", self.turns);
         let heard = if self.heard.0 == turn { self.heard.1.min(said.len()) } else { 0 };

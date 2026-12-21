@@ -199,7 +199,7 @@ mod tests {
     }
 
     fn meta<'a>(msg: &'a CanonicalMessage, key: &str) -> &'a str {
-        msg.metadata.get(key).map_or("", String::as_str)
+        msg.get_metadata(key).unwrap_or("")
     }
 
     /// Asks as turn "t" on topics named after `name`; returns the answer and the token messages.

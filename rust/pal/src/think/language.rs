@@ -17,6 +17,8 @@ pub struct Profile {
     pub pocket_model: &'static str,
     /// Synthesized once at start, so the first real sentence comes fast.
     pub warm_up: &'static str,
+    /// Said once Pal listens; "Michael" stands for the user's name.
+    pub greeting: &'static str,
     /// The built-in character, in the format of a character file (`character.rs`).
     pub character: &'static str,
     /// How to read the prosody tags, added to the prompt of every character.
