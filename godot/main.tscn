@@ -143,7 +143,7 @@ theme_override_styles/normal = SubResource("StyleBox_typed")
 theme_override_styles/focus = SubResource("StyleBox_typed")
 max_length = 500
 
-[node name="Party" type="Label" parent="."]
+[node name="Mode" type="Label" parent="."]
 layout_mode = 1
 offset_right = 140.0
 offset_bottom = 80.0

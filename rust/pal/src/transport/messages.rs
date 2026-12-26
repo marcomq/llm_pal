@@ -31,7 +31,7 @@ fn meta<'a>(msg: &'a CanonicalMessage, key: &str) -> &'a str {
     msg.get_metadata(key).unwrap_or("")
 }
 
-/// The turn of a data or control message; empty for a message of no turn, such as a prefill.
+/// The turn of a data or control message; empty for a message of no turn, such as a prefill (a read-ahead has an id of its own).
 pub(super) fn turn_of(msg: &CanonicalMessage) -> String {
     Some(meta(msg, CORRELATION_ID)).filter(|turn| !turn.is_empty()).unwrap_or(meta(msg, TURN)).to_string()
 }
@@ -60,6 +60,12 @@ fn age_us(id: u128) -> i64 {
     let sixteenths = ((id >> 72) & 0xF) as i64;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_micros() as i64);
     now - (ms * 1000 + sixteenths * 1000 / 16)
+}
+
+/// When `msg` was made, before it waited in its topic.
+pub fn sent_at(msg: &CanonicalMessage) -> Instant {
+    let now = Instant::now();
+    now.checked_sub(Duration::from_micros(age_us(msg.message_id).max(0) as u64)).unwrap_or(now)
 }
 
 /// `[pal.llm]`: what the model is asked.

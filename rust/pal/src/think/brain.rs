@@ -18,7 +18,7 @@ use crate::think::remote_llm::RemoteConfig;
 use crate::transport::{End, LlmRequest, Report, Spoken, Token, failed, trace_received};
 use crate::{Error, Result};
 
-/// How often a running reply checks whether its turn was cancelled.
+/// How often a running reply or read-ahead checks whether it was cancelled.
 const CANCEL_POLL: Duration = Duration::from_millis(50);
 const CAPACITY: usize = 1024;
 /// The server's tokens, read by the `pal_llm` handler before they go on to `pal.speech`.
@@ -27,7 +27,7 @@ pub const SERVER_CANCEL: &str = "pal.llm.cancel";
 
 enum Job {
     Close,
-    Prefill(Vec<Message>, Option<usize>, Sender<()>),
+    Prefill { messages: Vec<Message>, mark: Option<usize>, stop: Arc<AtomicBool>, done: Sender<()> },
     Reply { messages: Vec<Message>, stop: Arc<AtomicBool>, pieces: Sender<Piece> },
 }
 
@@ -83,9 +83,9 @@ impl Model {
                 for job in rx {
                     match job {
                         Job::Close => break,
-                        Job::Prefill(messages, mark, done) => {
+                        Job::Prefill { messages, mark, stop, done } => {
                             let read = match mark {
-                                Some(mark) => session.read_ahead(&messages, mark),
+                                Some(mark) => session.read_ahead(&messages, mark, &stop),
                                 None => session.prefill(&messages),
                             };
                             if let Err(e) = read {
@@ -113,11 +113,21 @@ impl Model {
     }
 
     /// Returns once the model has read `messages`, the last one only up to byte `mark` if given; a later reply
-    /// starting with them skips that part.
-    pub(crate) fn prefill(&self, messages: Vec<Message>, mark: Option<usize>) -> std::result::Result<(), HandlerError> {
+    /// starting with them skips that part. With a `mark`, it ends early once `cancelled`.
+    pub(crate) fn prefill(
+        &self,
+        messages: Vec<Message>,
+        mark: Option<usize>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> std::result::Result<(), HandlerError> {
+        let stop = Arc::new(AtomicBool::new(false));
         let (done, wait) = channel();
-        self.send(Job::Prefill(messages, mark, done))?;
-        let _ = wait.recv();
+        self.send(Job::Prefill { messages, mark, stop: stop.clone(), done })?;
+        while let Err(RecvTimeoutError::Timeout) = wait.recv_timeout(CANCEL_POLL) {
+            if cancelled() {
+                stop.store(true, Ordering::Relaxed);
+            }
+        }
         Ok(())
     }
 
@@ -201,7 +211,7 @@ pub fn handler(model: Option<Model>, mut server: Option<Server>, report: Report)
             LlmRequest::Prefill { messages, mark } => {
                 // The server keeps no cache; a fallback model reads everything on its first turn instead.
                 if let (None, Some(model)) = (&server, &model) {
-                    model.prefill(messages, mark)?;
+                    model.prefill(messages, mark, &|| ctx.is_cancelled())?;
                 }
                 report(Spoken::Prefilled);
                 return Ok(Handled::Ack);
@@ -222,5 +232,27 @@ pub fn handler(model: Option<Model>, mut server: Option<Server>, report: Report)
             return Ok(Handled::Ack);
         };
         model.reply(&turn, messages, ctx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cancelled_read_ahead_stops_the_model() {
+        let (jobs, rx) = channel();
+        let model = Model { jobs };
+        let thread = std::thread::spawn(move || {
+            let Ok(Job::Prefill { stop, done, .. }) = rx.recv() else { panic!("a prefill") };
+            let since = std::time::Instant::now();
+            while !stop.load(Ordering::Relaxed) && since.elapsed() < Duration::from_secs(5) {
+                std::thread::yield_now();
+            }
+            let _ = done.send(());
+            stop.load(Ordering::Relaxed)
+        });
+        model.prefill(Vec::new(), Some(0), &|| true).unwrap();
+        assert!(thread.join().unwrap());
     }
 }

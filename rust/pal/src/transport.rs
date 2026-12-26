@@ -39,9 +39,12 @@
 //! | `cancel` | stops | – | – |
 //! | `discard` | stops | drops | – |
 //! | `interrupt` | stops | – | cuts off |
+//!
+//! A `read_ahead` has an id of its own (`read-<n>`): the next request to the model cancels it.
 
 mod messages;
 
+use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::Arc;
@@ -52,7 +55,7 @@ use mq_bridge::models::{Endpoint, EndpointType, LimiterMiddleware, MemoryConfig,
 use mq_bridge::{Caller, CanonicalMessage, Handled, HandlerError, Publisher, Route, Topology};
 use tokio::runtime::Handle;
 
-pub use messages::{CORRELATION_ID, End, Input, LlmRequest, Report, Spoken, ToSpeaker, Token, trace_received};
+pub use messages::{CORRELATION_ID, End, Input, LlmRequest, Report, Spoken, ToSpeaker, Token, sent_at, trace_received};
 
 use crate::hear::stt;
 use crate::speak::handlers;
@@ -132,7 +135,8 @@ pub fn deploy<H: BlockingHandler>(
         Ok::<_, mq_bridge::anyhow::Error>((routes, server_cancel, llm_handler, speak_handler))
     });
     let (routes, server_cancel, llm_handler, speak_handler) = reply.map_err(routes_error)?;
-    let transport = Transport { rt: rt.clone(), routes, server_cancel, stt: Some(stt), model: model_thread };
+    let transport =
+        Transport { rt: rt.clone(), routes, server_cancel, stt: Some(stt), model: model_thread, reads: Cell::new(0) };
     let conversation_handler = ThreadedHandler::new(conversation(transport)?);
 
     let topic = |name| Endpoint::new_memory(name, CAPACITY);
@@ -184,6 +188,8 @@ pub struct Transport {
     server_cancel: Option<Publisher>,
     stt: Option<Caller>,
     model: Option<ModelThread>,
+    /// Read-aheads so far; the last one's id is `read-<reads>`.
+    reads: Cell<u64>,
 }
 
 impl Transport {
@@ -198,9 +204,22 @@ impl Transport {
     }
 
     /// Reads `messages` with the last one up to byte `mark` into the local model's cache, while the user goes on
-    /// saying it; `Spoken::Prefilled` follows.
+    /// saying it. The next request to the model cancels it, as it reads on from there itself.
     pub fn read_ahead(&self, messages: &[Message], mark: usize) -> Result<()> {
-        self.send_llm(LlmRequest::Prefill { messages: messages.to_vec(), mark: Some(mark) })
+        self.stop_reading();
+        self.reads.set(self.reads.get() + 1);
+        let request = LlmRequest::Prefill { messages: messages.to_vec(), mark: Some(mark) };
+        let msg = request.to_message().map_err(routes_error)?.with_metadata_kv(CORRELATION_ID, self.read_id());
+        self.send(&self.routes.llm, msg)
+    }
+
+    fn read_id(&self) -> String {
+        format!("read-{}", self.reads.get())
+    }
+
+    fn stop_reading(&self) {
+        let id = self.read_id();
+        self.routes.cancels.iter().for_each(|c| c.cancel(&id));
     }
 
     /// Starts the model's reply. A `held` reply waits in the gate for `release` or `discard`.
@@ -259,6 +278,7 @@ impl Transport {
     }
 
     fn send_llm(&self, request: LlmRequest) -> Result<()> {
+        self.stop_reading();
         self.send(&self.routes.llm, request.to_message().map_err(routes_error)?)
     }
 
@@ -280,7 +300,14 @@ impl Transport {
             let (llm, speech) = (publisher(LLM_IN).await?, publisher(SPEECH).await?);
             Ok::<_, mq_bridge::anyhow::Error>(Routes { llm, speech, cancels })
         });
-        Self { rt, routes: routes.expect("memory topics"), server_cancel: None, stt: Some(stt), model: None }
+        Self {
+            rt,
+            routes: routes.expect("memory topics"),
+            server_cancel: None,
+            stt: Some(stt),
+            model: None,
+            reads: Cell::new(0),
+        }
     }
 }
 

@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use super::answer::{Prepared, Reply};
 use super::unfinished::{UNFINISHED_WAIT, waits_for_more};
-use super::{AgentEvent, Conversation, Phase, State};
+use super::{AgentEvent, Conversation, MAX_LAG, Phase, State};
 use crate::hear::event::{Event, Segment};
 use crate::think::prosody_tags::ProsodyTags;
 use crate::transport::Input;
@@ -50,6 +50,10 @@ impl Conversation {
             Input::Event(Event::Segment(seg)) => (seg, false),
             Input::Event(Event::Resume | Event::Lost) | Input::Spoken(_) | Input::Typed(_) => return None,
         };
+        if self.too_late() || (self.cfg.demo && seg.forced_split) {
+            self.drop_speech(early);
+            return None;
+        }
         if let Some(before) = &self.carry {
             seg.pcm = [before.as_slice(), &seg.pcm].concat();
         }
@@ -78,7 +82,25 @@ impl Conversation {
             Cue::Speech(seg, early) => (seg, early),
         };
         let Some((text, text_at)) = self.transcribe(&seg, early) else { return Phase::Listening };
+        if self.too_late() {
+            self.drop_speech(early);
+            return Phase::Listening;
+        }
         self.understood(seg, early, text, t0, text_at)
+    }
+
+    /// Demo mode: the input waited, or its transcription took, longer than `MAX_LAG`.
+    fn too_late(&self) -> bool {
+        self.cfg.demo && self.sent_at.elapsed() > MAX_LAG
+    }
+
+    /// Demo mode: the room's talk came faster than Pal could follow, or without a break.
+    fn drop_speech(&mut self, early: bool) {
+        eprintln!("llm_pal: talk dropped after {} ms", self.sent_at.elapsed().as_millis());
+        self.carry = None;
+        if !early {
+            self.send(AgentEvent::Ignored);
+        }
     }
 
     /// The transcript is there: an unfinished sentence waits for more, anything else is answered.

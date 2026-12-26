@@ -6,7 +6,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use mq_bridge::blocking_handler::{HandlerContext, ThreadedHandler};
+use mq_bridge::blocking_handler::{CancelHandle, HandlerContext, ThreadedHandler};
 use mq_bridge::models::Endpoint;
 use mq_bridge::{Caller, CanonicalMessage, Handled, Route};
 use tokio::runtime::Runtime;
@@ -33,13 +33,16 @@ struct Topics {
     llm: Receiver<CanonicalMessage>,
     speech: Receiver<CanonicalMessage>,
     transcript: Arc<Mutex<String>>,
+    /// What the conversation cancelled.
+    cancelled: CancelHandle,
     _turn: MutexGuard<'static, ()>,
 }
 
 fn topics() -> Topics {
     let (turn, rt) = take_turn();
     let (llm, speech) = (collect(rt, LLM_IN), collect(rt, SPEECH));
-    Topics { rt, llm, speech, transcript: Arc::default(), _turn: turn }
+    let cancelled = ThreadedHandler::new(|_: CanonicalMessage, _: &HandlerContext| Ok(Handled::Ack)).cancel_handle();
+    Topics { rt, llm, speech, transcript: Arc::default(), cancelled, _turn: turn }
 }
 
 impl Drop for Topics {
@@ -86,11 +89,12 @@ fn pal(t: &Topics, barge_in: bool) -> (Conversation, Receiver<AgentEvent>) {
         remote: None,
         fallback: false,
         party: false,
+        demo: false,
         persona: None,
     };
     let persona = Persona::kitt(cfg.language, &cfg.user_name);
     let (tx, events) = channel();
-    let transport = Transport::without_routes(t.rt.handle().clone(), stt, Vec::new());
+    let transport = Transport::without_routes(t.rt.handle().clone(), stt, vec![t.cancelled.clone()]);
     let mut c = Conversation::new(cfg, Arc::default(), tx, transport, MicLink::new(None), persona, Instant::now());
     c.phase = Phase::Listening;
     (c, events)
@@ -361,6 +365,66 @@ fn speech_over_the_voice_does_not_spoil_a_pending_question() {
     report(&mut c, Spoken::Done { turn: "turn-1".into() });
     assert!(matches!(LlmRequest::from_message(&next(&t.llm)).unwrap(), LlmRequest::Prefill { .. }));
     assert_eq!(reply_of(next(&t.llm)), "turn-2");
+}
+
+#[test]
+fn in_demo_mode_talk_does_not_stop_or_follow_a_running_reply() {
+    let t = topics();
+    let (mut c, events) = pal(&t, false);
+    c.cfg.demo = true;
+    say(&t, &mut c, QUESTION, Event::Segment, true);
+    assert_eq!(reply_of(next(&t.llm)), "turn-1");
+    c.handle(Some(Input::Event(Event::SpeechStart { at_ms: 0 }))).unwrap();
+    say(&t, &mut c, "Und was ist mit Hekla?", Event::Pause, false);
+    say(&t, &mut c, "Und was ist mit Hekla?", Event::Segment, true);
+    assert!(events.try_iter().any(|e| matches!(e, AgentEvent::Ignored)));
+    nothing(&t.speech);
+    assert!(matches!(&c.phase, Phase::Replying(r) if r.id == "turn-1"));
+
+    report(&mut c, Spoken::Done { turn: "turn-1".into() });
+    assert!(matches!(LlmRequest::from_message(&next(&t.llm)).unwrap(), LlmRequest::Prefill { .. }));
+    nothing(&t.llm);
+    say(&t, &mut c, "Und was ist mit Hekla?", Event::Segment, true);
+    assert_eq!(reply_of(next(&t.llm)), "turn-2", "the next question after it is answered");
+}
+
+#[test]
+fn in_demo_mode_late_or_endless_talk_is_dropped() {
+    let t = topics();
+    let (mut c, events) = pal(&t, false);
+    let late = Instant::now().checked_sub(MAX_LAG + Duration::from_millis(100)).unwrap();
+    c.cfg.demo = true;
+    c.sent_at = late;
+    c.carry = Some(vec![0.0; 1600]);
+    say(&t, &mut c, QUESTION, Event::Pause, false);
+    say(&t, &mut c, QUESTION, Event::Segment, true);
+    assert!(c.carry.is_none());
+    c.sent_at = Instant::now();
+    say(&t, &mut c, QUESTION, |seg| Event::Segment(Segment { forced_split: true, ..seg }), false);
+    assert_eq!(events.try_iter().filter(|e| matches!(e, AgentEvent::Ignored)).count(), 2);
+    nothing(&t.llm);
+
+    c.cfg.demo = false;
+    c.sent_at = late;
+    say(&t, &mut c, QUESTION, Event::Segment, true);
+    assert_eq!(reply_of(next(&t.llm)), "turn-1", "other modes answer it");
+}
+
+#[test]
+fn the_next_request_to_the_model_cancels_a_read_ahead() {
+    let t = topics();
+    let (mut c, _events) = pal(&t, false);
+    say(&t, &mut c, QUESTION, Event::Pause, false);
+    assert_eq!(reply_of(next(&t.llm)), "turn-1");
+    c.handle(Some(Input::Event(Event::Resume))).unwrap();
+    assert_eq!(next(&t.llm).get_correlation_id(), Some("read-1"));
+    assert!(!t.cancelled.is_cancelled("read-1"));
+    say(&t, &mut c, QUESTION, Event::Pause, false);
+    assert_eq!(reply_of(next(&t.llm)), "turn-2");
+    assert!(t.cancelled.is_cancelled("read-1"));
+    c.handle(Some(Input::Event(Event::Resume))).unwrap();
+    assert_eq!(next(&t.llm).get_correlation_id(), Some("read-2"));
+    assert!(!t.cancelled.is_cancelled("read-2"));
 }
 
 #[test]

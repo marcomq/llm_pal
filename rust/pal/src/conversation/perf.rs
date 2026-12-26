@@ -107,6 +107,7 @@ impl Pal {
             remote: None,
             fallback: false,
             party: false,
+            demo: false,
             persona: None,
         };
         let persona = Persona::kitt(LANG, DEFAULT_NAME);
@@ -351,7 +352,7 @@ fn time_to_the_first_answer_with_the_models() {
     let persona = Persona::kitt(LANG, DEFAULT_NAME);
     let (model, _thread) =
         Model::start(&models().join("granite-3.3-2b-instruct-Q4_K_M.gguf"), persona.fixed_messages()).unwrap();
-    model.prefill(persona.context(), None).unwrap();
+    model.prefill(persona.context(), None, &|| false).unwrap();
     let stt = |rt: &Runtime| transport::start_stt(rt.handle(), &models().join("parakeet-tdt-0.6b-v3")).unwrap();
     let pal = Pal::start(stt, |report| brain::handler(Some(model), None, report), models());
     let mut turns = spoken_turns(true);

@@ -94,6 +94,10 @@ pub struct PalNode {
     /// effect on `start`.
     #[export]
     party_mode: bool,
+    /// Pal speaks every reply to its end and drops talk he can't keep up with; turns `barge_in` off. Takes
+    /// effect on `start`.
+    #[export]
+    demo_mode: bool,
     base: Base<Node>,
 }
 
@@ -123,6 +127,7 @@ impl INode for PalNode {
             llm_effort: GString::new(),
             llm_fallback: false,
             party_mode: false,
+            demo_mode: false,
             base,
         }
     }
@@ -232,12 +237,13 @@ impl PalNode {
             llm_model: self.llm_model.to_string(),
             voice: self.pocket_voice.to_string(),
             fish,
-            barge_in: self.barge_in,
+            barge_in: self.barge_in && !self.demo_mode,
             language,
             user_name: if user_name.trim().is_empty() { DEFAULT_NAME.into() } else { user_name },
             remote,
             fallback: self.llm_fallback,
             party: self.party_mode,
+            demo: self.demo_mode,
             persona: (!self.persona_file.is_empty()).then(|| self.persona_file.to_string().into()),
         }));
     }

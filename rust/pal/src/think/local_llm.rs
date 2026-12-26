@@ -64,6 +64,8 @@ pub struct LocalLlm {
     banned: Vec<LlamaLogitBias>,
     path: PathBuf,
     format: Format,
+    /// Tokens per decode while a prompt's reading may be stopped.
+    chunk: usize,
 }
 
 fn err(e: impl std::fmt::Display) -> Error {
@@ -100,7 +102,9 @@ impl LocalLlm {
             _ if chat_template.contains("<|im_start|>") => Format::ChatMlPlain,
             _ => Format::ChatMl,
         };
-        Ok(Self { model, backend, cfg, threads, banned, path, format })
+        // A GPU reads a whole line in less time than a second decode would cost.
+        let chunk = if backend.supports_gpu_offload() { BATCH } else { CPU_CHUNK };
+        Ok(Self { model, backend, cfg, threads, banned, path, format, chunk })
     }
 }
 
@@ -134,6 +138,8 @@ impl LocalLlm {
 }
 
 const BATCH: usize = 512;
+/// A decode can't be stopped; on a phone's CPU a full batch takes seconds.
+const CPU_CHUNK: usize = 32;
 /// Before `top_p`, which would otherwise sort the whole vocabulary for every token.
 const TOP_K: i32 = 64;
 /// Covers the earlier replies in the prompt plus the one being generated.
@@ -205,14 +211,14 @@ impl LlmSession<'_> {
     /// Reads `messages` into the cache ahead of time, so a reply to a prompt that starts with them only reads the
     /// rest. Pal calls this while it speaks, after the history changed.
     pub fn prefill(&mut self, messages: &[Message]) -> Result<()> {
-        self.read(&turns(self.llm.format, messages))?;
+        self.read(&turns(self.llm.format, messages), None)?;
         self.prefilled = Some(self.cached.len());
         Ok(())
     }
 
     /// Reads `messages` with the last one cut after `mark` bytes, while the user is still saying it: a reply to a
-    /// line that starts the same reads only the rest.
-    pub fn read_ahead(&mut self, messages: &[Message], mark: usize) -> Result<()> {
+    /// line that starts the same reads only the rest. Once `stop` is set it ends early, keeping what it has read.
+    pub fn read_ahead(&mut self, messages: &[Message], mark: usize, stop: &AtomicBool) -> Result<()> {
         let Some(last) = messages.last() else { return Ok(()) };
         if last.content.get(..mark).is_none() {
             return Ok(());
@@ -221,17 +227,17 @@ impl LlmSession<'_> {
         let format = self.llm.format;
         let full = turns(format, messages);
         let cut = full.len() - format.message_end(last.role).len() - last.content.len() + mark;
-        self.read(&full[..cut])
+        self.read(&full[..cut], Some(stop))
     }
 
-    fn read(&mut self, text: &str) -> Result<()> {
+    fn read(&mut self, text: &str, stop: Option<&AtomicBool>) -> Result<()> {
         let vocab = self.llm.model.vocab();
         let prompt = vocab.tokenize(text.as_bytes(), vocab.should_add_bos(), true);
         if prompt.len() + self.llm.cfg.max_tokens > self.llm.cfg.n_ctx as usize {
             return Ok(());
         }
         let mut batch = LlamaBatch::new(BATCH, 1);
-        let fed = self.feed(&prompt, false, &mut batch);
+        let fed = self.feed(&prompt, false, stop, &mut batch);
         if fed.is_err() {
             self.forget();
         }
@@ -247,7 +253,14 @@ impl LlmSession<'_> {
 
     /// Brings the cache to `prompt`, reading only what differs, with a checkpoint after the fixed messages and at the
     /// end. With `logits`, the last token is decoded again if needed, so sampling can start from it.
-    fn feed(&mut self, prompt: &[LlamaToken], logits: bool, batch: &mut LlamaBatch) -> Result<()> {
+    /// Once `stop` is set it ends after the running decode; the next prompt reads on from there.
+    fn feed(
+        &mut self,
+        prompt: &[LlamaToken],
+        logits: bool,
+        stop: Option<&AtomicBool>,
+        batch: &mut LlamaBatch,
+    ) -> Result<()> {
         let started = Instant::now();
         let n_prompt = prompt.len();
         let same = self.cached.iter().zip(prompt).take_while(|(a, b)| a == b).count().min(n_prompt - logits as usize);
@@ -266,27 +279,29 @@ impl LlmSession<'_> {
         {
             self.restore(&prompt[..e]);
         }
-        self.last_prefill = n_prompt - self.cached.len();
-        while self.cached.len() < n_prompt {
+        let restored = self.cached.len();
+        let chunk = if stop.is_some() { self.llm.chunk } else { BATCH };
+        while self.cached.len() < n_prompt && !stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
             let start = self.cached.len();
-            let stop = match fixed_end {
+            let end = match fixed_end {
                 Some(e) if start < e => e,
                 _ => n_prompt,
             }
-            .min(start + BATCH);
+            .min(start + chunk);
             batch.clear();
-            for (pos, &t) in prompt.iter().enumerate().take(stop).skip(start) {
+            for (pos, &t) in prompt.iter().enumerate().take(end).skip(start) {
                 batch.add(t, pos as i32, &[0], pos + 1 == n_prompt).map_err(err)?;
             }
             self.ctx.decode(batch).map_err(err)?;
-            self.cached.extend_from_slice(&prompt[start..stop]);
-            if Some(stop) == fixed_end || stop == n_prompt {
+            self.cached.extend_from_slice(&prompt[start..end]);
+            if Some(end) == fixed_end || end == n_prompt {
                 self.checkpoint(fixed_end);
             }
-            if Some(stop) == fixed_end && self.store {
+            if Some(end) == fixed_end && self.store {
                 self.save();
             }
         }
+        self.last_prefill = self.cached.len() - restored;
         // `lost`: tokens the prompt shared with the cache but read again, as the memory couldn't be cut there.
         tracing::debug!(
             kind = if logits { "reply" } else { "prefill" },
@@ -537,7 +552,7 @@ impl LlmSession<'_> {
             return Err(err(format!("prompt of {n_prompt} tokens does not fit n_ctx {}", cfg.n_ctx)));
         }
         let mut batch = LlamaBatch::new(BATCH, 1);
-        self.feed(&prompt, true, &mut batch)?;
+        self.feed(&prompt, true, Some(cancel), &mut batch)?;
 
         let mut sampler = LlamaSampler::chain_simple([
             LlamaSampler::logit_bias(model.n_vocab(), &self.llm.banned),
@@ -792,7 +807,7 @@ mod tests {
             let stop = AtomicBool::new(false);
             session.reply(&m, &stop, &mut |_| stop.store(true, Ordering::Relaxed)).unwrap();
             let read = (session.last_prefill(), tokens(&prompt_text(format, &m)));
-            session.read_ahead(&m, said.rfind(' ').unwrap()).unwrap();
+            session.read_ahead(&m, said.rfind(' ').unwrap(), &AtomicBool::new(false)).unwrap();
             (read, session.last_prefill())
         };
         let head = tokens(&format!("{history}{}Wie wird das", opening(format, Role::User)));
@@ -803,6 +818,32 @@ mod tests {
         assert!(read <= of - head, "the reply reads on from the read-ahead");
         let ((read, of), _) = ask("Wie war das Wetter gestern in Berlin?");
         assert!(read <= of - tokens(&history), "a change before the mark goes back to the prefill");
+    }
+
+    #[test]
+    #[ignore = "needs the GGUF model"]
+    fn a_stopped_prompt_is_read_on_by_the_next() {
+        let llm = LocalLlm::new(&model_path(), LlmConfig::default()).unwrap();
+        let mut session = llm.session().unwrap();
+        let long = "Erzähl mir etwas über Vulkane in Island. ".repeat(100);
+        let asked = [Message::new(Role::System, "Be brief."), Message::new(Role::User, long)];
+        let vocab = llm.model.vocab();
+        let of = vocab.tokenize(prompt_text(llm.format, &asked).as_bytes(), vocab.should_add_bos(), true).len();
+
+        let stop = AtomicBool::new(false);
+        let reply = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                stop.store(true, Ordering::Relaxed);
+            });
+            session.reply(&asked, &stop, &mut |_| panic!("no text after a stop")).unwrap()
+        });
+        assert!(reply.is_empty());
+        let read = session.last_prefill();
+        assert!(read < of, "stopped before the end");
+        let reply = session.reply(&asked, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        assert!(!reply.is_empty());
+        assert_eq!(session.last_prefill(), of - read, "nothing is read twice");
     }
 
     #[test]

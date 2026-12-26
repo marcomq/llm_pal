@@ -189,6 +189,8 @@ struct Conversation {
     /// Speech of an unfinished sentence, put before the next segment.
     carry: Option<Vec<f32>>,
     turns: u64,
+    /// When the input being handled was sent; it may have waited in `[pal.inbox]`.
+    sent_at: Instant,
     /// The greeting is queued or plays, until `Spoken::Quiet`: a typed line stops it even before it is audible.
     greeting: bool,
     timing: Option<Timing>,
@@ -225,6 +227,7 @@ impl Conversation {
             pending: None,
             carry: None,
             turns: 0,
+            sent_at: Instant::now(),
             greeting: false,
             timing: None,
             barge: None,
@@ -267,7 +270,10 @@ fn conversation_handler(
                 .unwrap_or_else(|_| Err(Error::Routes("the conversation panicked".into())))
         };
         if let Some(c) = &mut conversation
-            && let Err(e) = handled(c)
+            && let Err(e) = {
+                c.sent_at = transport::sent_at(&msg);
+                handled(c)
+            }
         {
             if !matches!(e, Error::Stopped) {
                 c.send(AgentEvent::Failed(e.to_string()));
@@ -309,6 +315,8 @@ fn run(cfg: AgentConfig, shared: Arc<Shared>, events: Sender<AgentEvent>) -> Res
 
 /// The greeting's turn id, before the first turn.
 const GREETING_TURN: &str = "turn-0";
+/// Demo mode: speech whose transcript isn't ready this long after it was heard is dropped.
+const MAX_LAG: Duration = Duration::from_millis(2500);
 const LIVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long closing the app waits for the agent's thread, so a stuck one can't keep the app open.
 const STOP_WAIT: Duration = Duration::from_secs(10);
@@ -356,7 +364,7 @@ fn load(cfg: &AgentConfig, shared: &Shared, persona: &Persona, rt: &Handle) -> R
             let (model, thread) = Model::start(&path, fixed)?;
             took("llm loaded");
             if let Some(context) = warm {
-                model.prefill(context, None).map_err(|e| Error::Llm(e.to_string()))?;
+                model.prefill(context, None, &|| false).map_err(|e| Error::Llm(e.to_string()))?;
             }
             Ok((model, thread))
         })
@@ -418,6 +426,9 @@ pub struct AgentConfig {
     /// Party mode: Pal answers only when called by name or asked for a joke, and speaks up when the room's talk
     /// stops.
     pub party: bool,
+    /// Demo mode: a reply that runs is spoken to its end, whoever talks meanwhile, and speech that can't be
+    /// understood within `MAX_LAG` of its end is dropped. Needs `barge_in` off.
+    pub demo: bool,
     /// A character file for `language`; the built-in character without one or if it can't be read.
     pub persona: Option<PathBuf>,
 }

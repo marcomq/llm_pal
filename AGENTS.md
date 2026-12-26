@@ -75,6 +75,11 @@ words, or room talk in party mode, or `RESUME_AFTER` of quiet without a segment:
 voice ended on a question and doesn't overlap it (`Party::addressed`). After 5 s of silence following such talk,
 Pal says a quip or pool reply to one of its lines, or else the model comments on it (`silence_prompt`); once per talk.
 
+**Demo mode** (`AgentConfig.demo`): Pal answers everyone, but a running reply (no longer `held`) is spoken to its end:
+no pause, no `go_on`, no `pending`; speech meanwhile is `Ignored`. `godot.rs` turns `barge_in` off with it. Speech
+whose transcript isn't ready `MAX_LAG` (2.5 s) after its event was sent (`Conversation::sent_at`) and speech without a
+break (`forced_split`) are dropped.
+
 ## mq-bridge
 
 Topics, routes and reports: the diagram at the top of `transport.rs`. What it doesn't show:
@@ -114,6 +119,11 @@ Topics, routes and reports: the diagram at the top of `transport.rs`. What it do
   Models with recurrent layers (such as Qwen3.5, no longer offered): the cache goes back only to checkpoints (after the fixed messages, the last prefill,
   the last two read-aheads or prompts). A checkpoint inside a prompt would split its reading into two decodes,
   ~80 ms more on Metal, so read-aheads make them outside the reply's time.
+- Reading a prompt can be stopped between decodes (`LlmSession::feed`): on a CPU every `CPU_CHUNK` tokens, on a GPU every
+  `BATCH`, so a line stays one decode there. What was read stays in the cache. A reply's prompt stops with its turn; a
+  read-ahead has an id of its own (`read-<n>`), cancelled by the next request to the model (`Transport::stop_reading`).
+  Only the history's prefill always runs to its end. llama.cpp's abort callback would stop inside a decode, but
+  `llama-cpp-2` 0.1.161 doesn't offer it.
 - Thread counts for Pocket TTS (xn), Parakeet and Smart Turn: `cpu::fast_cores()`; for llama.cpp `cpu::llm_threads()`, only the biggest cores (2 on the Pixel 6a, ~1.5× faster than 4).
 - `remote_llm.rs`: builds the mq-bridge endpoint: `openai_chat` with `messages_from_payload` for Ollama and OpenAI,
   the streaming `http_bulk` recipe for Anthropic's `/messages`. Both stream to `pal.llm.tokens` (`stream_to`) and
@@ -147,15 +157,15 @@ explicit consent; never add recordings or cloned voices to the repository or the
 
 - `PalNode` (`godot.rs`): vars `user_name`, `llm_provider` (`local`/`ollama`/`openai`/`anthropic`),
   `llm_url`, `llm_remote_model`, `llm_effort`, `llm_api_key`, `llm_fallback`, `fish_api_key`, `fish_voice_id`, `fish_model`,
-  `smart_turn`, `barge_in`, `party_mode`. Signals:
+  `smart_turn`, `barge_in`, `party_mode`, `demo_mode`. Signals:
   `ready_to_listen`, `heard`, `said`, `turn_done`, `interrupted`, `ignored`, `failed`, `reply_failed`.
 - Typed lines: the T label or key T opens a field; `PalNode.type_line` → `Agent::type_line` → `Input::Typed` on
   `pal.inbox`. No STT and no tags; it ends a running reply like words after a barge-in.
 - `main.gd`: subtitles (`You` above the voice box, `Reply` below, without prosody tags), brighter red while said. While nothing moves it draws
   nothing and runs at `IDLE_FPS` (`low_processor_mode`); anything animated must count as `moving` in `_process`.
-  `_start()` copies settings onto `PalNode`. The "…" label or key S opens the settings form; the P0/P1
-  label or key P switches party mode (`user/party`).
-- `settings.gd` (`Settings`): saves to `user://settings.cfg` (sections `user` incl. `party`, `voice`, `persona`, `fish`, `llm`); saving restarts Pal. An empty
+  `_start()` copies settings onto `PalNode`. The "…" label or key S opens the settings form; the P0/P1/P2
+  label or key P switches the mode (`user/mode`): demo, normal, party. `user/party` is only read from older settings.
+- `settings.gd` (`Settings`): saves to `user://settings.cfg` (sections `user` incl. `mode`, `voice`, `persona`, `fish`, `llm`); saving restarts Pal. An empty
   URL means the provider default (in `settings.gd` and `remote_llm.rs`). An empty model is replaced by the provider's
   model default from `settings.gd` only; `remote_llm.rs` has no model default and sends the model as given. The same
   goes for the effort (`llm/effort`), except that an own OpenAI model gets none, as its accepted values vary.
@@ -186,7 +196,7 @@ explicit consent; never add recordings or cloned voices to the repository or the
   a short pause, then the end (held reply plays); a pause, then going on (one reply to the whole); a finished
   question, then more before the reply is heard (one reply to both); a sentence
   ending in "und …", then more; barge-in with words (stops, history cut) and without (a cough: goes on after
-  ~1.2 s); a joke; party talk without "KITT", silence, then with "KITT"; an unreachable server (fallback or
+  ~1.2 s); a joke; party talk without "KITT", silence, then with "KITT"; demo mode with people talking over the reply (it goes on); an unreachable server (fallback or
   `reply_failed`); the microphone gone (message, no hang).
 - Format with `cargo fmt -p pal`. A plain `cargo fmt` also reformats `pal-tts`.
 

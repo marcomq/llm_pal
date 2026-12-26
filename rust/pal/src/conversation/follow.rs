@@ -62,6 +62,12 @@ impl Conversation {
                 }
             }
             Input::Event(_) if t.held => {}
+            // Demo mode: nobody interrupts a running reply, and what is said meanwhile isn't answered later.
+            Input::Event(event) if self.cfg.demo => {
+                if matches!(event, Event::Segment(_)) {
+                    self.send(AgentEvent::Ignored);
+                }
+            }
             Input::Event(Event::BargeIn { .. }) if self.cfg.barge_in => self.pause_for_barge_in(),
             // Speech after a barge-in ends the reply; whether its paused voice goes on depends on the words.
             Input::Event(event @ (Event::Pause(_) | Event::Segment(_))) if self.barge.is_some() => {
