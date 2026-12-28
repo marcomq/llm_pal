@@ -10,7 +10,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-cpal = "0.18.2"
+cpal_duplex = "0.1.0"
 godot = { version = "0.5.6", features = ["api-4-7"] }
 hound = "3.5.1"
 # URLs are ASCII here (Hugging Face, local endpoints); 1.0.0 skips IDNA's ICU crates.
@@ -38,9 +38,4 @@ ureq = "3"
 xn = "0.2.11"
 
 [target.'cfg(target_os = "android")'.dependencies]
-# AAudio LowLatency performance mode; without it Android uses the slow mixer path with large bursts.
-cpal = { version = "0.18.2", features = ["realtime"] }
-# cpal needs the JavaVM and Context, see platform/android.rs.
-jni-sys = "0.4.1"
 libc = "0.2"
-ndk-context = "0.1.1"

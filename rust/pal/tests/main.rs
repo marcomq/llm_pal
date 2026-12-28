@@ -26,7 +26,6 @@ fn mic_config(smart_turn: bool) -> MicConfig {
     MicConfig {
         vad_model: models().join("silero_vad.onnx"),
         turn_model: smart_turn.then(|| models().join("smart-turn-v3.2-cpu.onnx")),
-        device: None,
         drop_echo: false,
     }
 }

@@ -14,8 +14,8 @@ the user by name (default "Michael", spoken "Maikel"). Rust workspace in `rust/`
 | `godot/` | UI (`main.gd`, `main.tscn`), settings form (`settings.gd`), KITT shader |
 | `generate_voice` | Separate crate `pal-voice`, not in the workspace or the APK: makes a voice of one's own from a recording. Needs Kyutai's gated cloning model |
 
-Paths below are relative to `rust/pal/src`. `platform/desktop.rs` is empty; `platform/android.rs` has the same three
-functions (`init_audio`, `init_log`, `background_thread`). No `cfg(target_os)` outside `platform/`.
+Paths below are relative to `rust/pal/src`. `platform/desktop.rs` and `platform/android.rs` have the same three
+functions (`init_log`, `log_filter`, `background_thread`). No `cfg(target_os)` outside `platform/`.
 
 ## The flow: microphone → reply
 
@@ -30,9 +30,11 @@ conversation and with it the reply routes, the agent's thread stops the input si
 0. **Models**: `downloader::ensure` fetches what is missing into the model folder (sha256-checked), on every
    platform. Pocket's files go to `pocket/`, read through `pal_tts::use_local_files`.
 1. **Microphone**: the mq-bridge custom input endpoint `pal_mic` (`hear/mic.rs`, config `MicConfig`, shared flags and
-   echo reference in `MicLink`). `capture.rs` opens the device (cpal callback only
-   downmixes into a lock-free ring). The `pal-audio` worker thread runs resample → echo cancellation (`echo.rs`) →
-   Silero VAD (`vad.rs`) → segmenter (`segmenter.rs`) → Smart Turn (`turn.rs`) → prosody (`prosody.rs`).
+   echo reference in `MicLink`). The device opens together with the output, while loading, as one
+   `cpal_duplex::Duplex` on the voice's playback thread (`speak/playback.rs`); its callback only fills a lock-free ring
+   (`capture.rs`), which `MicLink` hands to `pal_mic`. If either device goes, the conversation ends (`Lost`).
+   The `pal-audio` worker thread runs resample → echo cancellation (`echo.rs`) → Silero VAD (`vad.rs`) → segmenter
+   (`segmenter.rs`) → Smart Turn (`turn.rs`) → prosody (`prosody.rs`).
 2. **Events** (`hear/event.rs`): `SpeechStart`, `Pause(Segment)`, `Segment(Segment)`, `Resume`, `BargeIn`, `Lost`, as
    mq-bridge messages. With the reply routes' `Spoken` reports they reach the conversation as `transport::Input`.
 3. **Pause vs. segment**: `Pause` means a short pause; the reply is prepared but held (`early`). `Segment` means the

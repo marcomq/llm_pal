@@ -646,6 +646,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "cpal_duplex"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eeafe600c9c3b79956d566a0af14c0a4ea0ca06dc94f4def0539d6618d272a0a"
+dependencies = [
+ "cpal",
+ "jni-sys 0.4.1",
+ "libc",
+ "ndk-context",
+ "rtrb",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2589,16 +2603,14 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
- "cpal",
+ "cpal_duplex",
  "godot",
  "hound",
  "idna_adapter",
- "jni-sys 0.4.1",
  "libc",
  "llama-cpp-2",
  "mq-bridge",
  "mq-bridge-onnx",
- "ndk-context",
  "ort",
  "pal-tts",
  "realfft",

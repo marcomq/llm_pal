@@ -1,68 +1,43 @@
-//! Microphone capture: the cpal callback downmixes to mono and pushes into a lock-free ring.
+//! The microphone's samples on their way from the audio callback to the worker thread. The stream itself is one
+//! with the output (`speak::playback` opens both with `cpal_duplex`).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{BufferSize, Stream, StreamConfig};
+use cpal_duplex::Stats;
 
-use crate::Error;
+/// About 2 s at 48 kHz; the rate isn't known yet when the ring is made.
+const RING: usize = 96_000;
 
-const RING_SECONDS: u32 = 2;
-
+/// The open microphone, mono at `sample_rate`; it records as long as the `Playback` it came from lives.
 pub struct Capture {
-    _stream: Stream,
+    pub samples: rtrb::Consumer<f32>,
     pub sample_rate: u32,
     pub device_name: String,
-    /// Set once the stream can't deliver any more: the device is gone or the stream must be rebuilt.
-    pub failed: Arc<AtomicBool>,
+    pub stats: Arc<Stats>,
 }
 
-fn name_of(dev: &cpal::Device) -> String {
-    dev.description().map(|d| d.name().to_string()).unwrap_or_else(|_| "?".into())
-}
-
-/// The input whose name contains `wanted` (case-insensitive), else the default input.
-fn input_device(host: &cpal::Host, wanted: Option<&str>) -> Option<cpal::Device> {
-    if let Some(w) = wanted {
-        let w = w.to_lowercase();
-        return host.input_devices().ok()?.find(|d| name_of(d).to_lowercase().contains(&w));
+impl Capture {
+    /// True once the streams can't go on: a device is gone or they must be rebuilt.
+    pub fn failed(&self) -> bool {
+        self.stats.failed.load(Ordering::Relaxed)
     }
-    host.default_input_device()
+
+    /// Drops what was recorded so far.
+    pub fn clear(&mut self) {
+        let stale = self.samples.slots();
+        if let Ok(chunk) = self.samples.read_chunk(stale) {
+            chunk.commit_all();
+        }
+    }
 }
 
-pub fn start(device: Option<&str>) -> Result<(Capture, rtrb::Consumer<f32>), Error> {
-    crate::platform::init_audio()?;
-    let host = cpal::default_host();
-    let dev = input_device(&host, device).ok_or_else(|| Error::Audio(format!("no input device {device:?}")))?;
-    let default = dev.default_input_config().map_err(|e| Error::Audio(format!("input config: {e}")))?;
-    let channels = default.channels().max(1);
-    let sample_rate = default.sample_rate();
-    let config = StreamConfig { channels, sample_rate, buffer_size: BufferSize::Default };
-
-    let (mut tx, rx) = rtrb::RingBuffer::<f32>::new((sample_rate * RING_SECONDS) as usize);
-    let ch = channels as usize;
-    let failed = Arc::new(AtomicBool::new(false));
-    let dead = failed.clone();
-    let stream = dev
-        .build_input_stream(
-            config,
-            move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                for frame in data.chunks(ch) {
-                    let mono = frame.iter().sum::<f32>() / frame.len() as f32;
-                    // A full ring means the worker fell behind; the sample is dropped.
-                    let _ = tx.push(mono);
-                }
-            },
-            move |e| {
-                eprintln!("llm_pal: input stream error: {e}");
-                if matches!(e.kind(), cpal::ErrorKind::StreamInvalidated | cpal::ErrorKind::DeviceNotAvailable) {
-                    dead.store(true, Ordering::Relaxed);
-                }
-            },
-            None,
-        )
-        .map_err(|e| Error::Audio(format!("input stream: {e}")))?;
-    stream.play().map_err(|e| Error::Audio(format!("input play: {e}")))?;
-    Ok((Capture { _stream: stream, sample_rate, device_name: name_of(&dev), failed }, rx))
+/// The ring for a `Capture`, and the callback's end that fills it.
+pub fn ring() -> (impl FnMut(&[f32]) + Send + 'static, rtrb::Consumer<f32>) {
+    let (mut tx, rx) = rtrb::RingBuffer::<f32>::new(RING);
+    // A full ring means the worker fell behind or hasn't started; the sample is dropped.
+    let tap = move |frame: &[f32]| {
+        let _ = tx.push(frame[0]);
+    };
+    (tap, rx)
 }

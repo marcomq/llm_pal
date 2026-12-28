@@ -95,7 +95,7 @@ fn pal(t: &Topics, barge_in: bool) -> (Conversation, Receiver<AgentEvent>) {
     let persona = Persona::kitt(cfg.language, &cfg.user_name);
     let (tx, events) = channel();
     let transport = Transport::without_routes(t.rt.handle().clone(), stt, vec![t.cancelled.clone()]);
-    let mut c = Conversation::new(cfg, Arc::default(), tx, transport, MicLink::new(None), persona, Instant::now());
+    let mut c = Conversation::new(cfg, Arc::default(), tx, transport, Arc::default(), persona, Instant::now());
     c.phase = Phase::Listening;
     (c, events)
 }

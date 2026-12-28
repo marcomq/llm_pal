@@ -351,7 +351,7 @@ fn load(cfg: &AgentConfig, shared: &Shared, persona: &Persona, rt: &Handle) -> R
     let pocket = std::thread::spawn({
         let (voice, language, fish) = (voice_file.to_string_lossy().into_owned(), cfg.language, cfg.fish.clone());
         move || {
-            let speaker = PocketSpeaker::with_fish(&voice, language, fish)?;
+            let speaker = PocketSpeaker::open(&voice, language, fish, true)?;
             took("voice ready");
             Ok(speaker)
         }
@@ -376,12 +376,11 @@ fn load(cfg: &AgentConfig, shared: &Shared, persona: &Persona, rt: &Handle) -> R
 
     let _ = shared.output.set(speaker.output());
     let echo = cfg.barge_in.then(|| speaker.output().take_echo_reference()).flatten();
-    let mic = MicLink::new(echo);
+    let mic = MicLink::new(speaker.output().take_capture(), echo);
     let _ = shared.mic.set(mic.clone());
     let mic_config = MicConfig {
         vad_model: dir.join("silero_vad.onnx"),
         turn_model: cfg.smart_turn.then(|| dir.join("smart-turn-v3.2-cpu.onnx")),
-        device: None,
         drop_echo: !cfg.barge_in,
     };
     let parts = Parts {

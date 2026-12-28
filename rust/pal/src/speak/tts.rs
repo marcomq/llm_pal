@@ -1,5 +1,5 @@
 //! Kyutai Pocket TTS in-process: the same voice on every platform. One thread generates, a second one
-//! owns the pal-core playback (cpal streams stay on their thread), which also provides the output level.
+//! owns the playback (the audio streams stay on their thread), which also provides the output level.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -46,11 +46,12 @@ impl PocketSpeaker {
     /// `voice` is a Pocket TTS catalog name such as "juergen" or a `.safetensors` voice file. Blocks until the
     /// model is loaded.
     pub fn new(voice: &str, language: Language) -> Result<Self> {
-        Self::with_fish(voice, language, None)
+        Self::open(voice, language, None, false)
     }
 
-    /// Like [`Self::new`]; with `fish`, Fish Audio speaks and Pocket takes over when it gives no audio.
-    pub fn with_fish(voice: &str, language: Language, fish: Option<FishConfig>) -> Result<Self> {
+    /// Like [`Self::new`]; with `fish`, Fish Audio speaks and Pocket takes over when it gives no audio. With `mic`,
+    /// the microphone opens too (`PlaybackState::take_capture`).
+    pub fn open(voice: &str, language: Language, fish: Option<FishConfig>, mic: bool) -> Result<Self> {
         xn::set_num_threads(crate::cpu::fast_cores());
         let tts = PocketTts::load(language.profile().pocket_model, voice)
             .map_err(|e| Error::Tts(format!("pocket tts: {e:#}")))?;
@@ -67,9 +68,9 @@ impl PocketSpeaker {
         let (ready_tx, ready_rx) = sync_channel(1);
         let (g, p, s, reports) = (generation.clone(), pending.clone(), said.clone(), report.clone());
         std::thread::spawn(move || {
-            let mut playback = match Playback::start() {
+            let mut playback = match Playback::start(mic) {
                 Ok(pb) => pb,
-                Err(e) => return drop(ready_tx.send(Err(Error::Tts(e.to_string())))),
+                Err(e) => return drop(ready_tx.send(Err(e))),
             };
             let _ = ready_tx.send(Ok(playback.state.clone()));
             let state = playback.state.clone();

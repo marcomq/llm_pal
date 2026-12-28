@@ -114,7 +114,7 @@ impl Pal {
         let (events_tx, events) = channel();
         let transport = Transport::without_routes(rt.handle().clone(), stt, cancels);
         let mut c =
-            Conversation::new(cfg, Arc::default(), events_tx, transport, MicLink::new(None), persona, Instant::now());
+            Conversation::new(cfg, Arc::default(), events_tx, transport, Arc::default(), persona, Instant::now());
         c.phase = Phase::Listening;
         let (prefilled_tx, prefilled) = channel();
         let conversation = move |msg: CanonicalMessage, _: &HandlerContext| {
@@ -274,7 +274,6 @@ fn spoken_turns(smart_turn: bool) -> Vec<Vec<(Duration, Event)>> {
     let config = MicConfig {
         vad_model: models().join("silero_vad.onnx"),
         turn_model: smart_turn.then(|| models().join("smart-turn-v3.2-cpu.onnx")),
-        device: None,
         drop_echo: false,
     };
     let (mut turns, mut turn, mut last_ms) = (Vec::new(), Vec::new(), None);

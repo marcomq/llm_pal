@@ -16,7 +16,7 @@ use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::Error;
-use crate::hear::capture;
+use crate::hear::capture::Capture;
 use crate::hear::echo::{EchoCanceller, EchoReference};
 use crate::hear::event::{Event, Segment};
 use crate::hear::prosody;
@@ -34,17 +34,14 @@ pub struct MicConfig {
     /// Smart Turn model: at a pause, a finished turn ends the segment at once instead of after `end_silence_ms`.
     #[serde(default)]
     pub turn_model: Option<PathBuf>,
-    /// Part of the input device name; `None` takes the default input.
-    #[serde(default)]
-    pub device: Option<String>,
     /// When the output stops, speech that began during it is dropped: without barge-in it is Pal's own echo, and
     /// the user's next words would otherwise join it.
     #[serde(default)]
     pub drop_echo: bool,
 }
 
-/// What the app and a running microphone share besides the events. Without a link given to `endpoint`, the
-/// consumer gets a fresh one: no echo cancellation and nobody reading the flags.
+/// What the app and a running microphone share besides the events. A consumer fails without a link that holds the
+/// open microphone.
 #[derive(Default)]
 pub struct MicLink {
     /// Set while the app plays audio; speech starting meanwhile also emits `Event::BargeIn`.
@@ -53,13 +50,15 @@ pub struct MicLink {
     pub in_speech: AtomicBool,
     live: AtomicBool,
     device: OnceLock<String>,
+    /// The open microphone; the consumer takes it.
+    capture: Mutex<Option<Capture>>,
     /// What the output plays, removed from the microphone signal.
     echo: Mutex<Option<EchoReference>>,
 }
 
 impl MicLink {
-    pub fn new(echo: Option<EchoReference>) -> Arc<Self> {
-        Arc::new(Self { echo: Mutex::new(echo), ..Self::default() })
+    pub fn new(capture: Option<Capture>, echo: Option<EchoReference>) -> Arc<Self> {
+        Arc::new(Self { capture: Mutex::new(capture), echo: Mutex::new(echo), ..Self::default() })
     }
 
     /// True once the microphone delivers sound, not just the digital silence some devices (e.g. Bluetooth
@@ -90,8 +89,7 @@ pub fn endpoint(config: &MicConfig, link: Arc<MicLink>) -> Result<Endpoint, Erro
     register()?;
     *NEXT_LINK.lock().unwrap_or_else(|e| e.into_inner()) = Some(link);
     let config = serde_json::json!({ "custom": { "name": NAME, "config": {
-        "vad_model": config.vad_model, "turn_model": config.turn_model, "device": config.device,
-        "drop_echo": config.drop_echo,
+        "vad_model": config.vad_model, "turn_model": config.turn_model, "drop_echo": config.drop_echo,
     }}});
     serde_json::from_value(config).map_err(|e| Error::Audio(e.to_string()))
 }
@@ -117,7 +115,7 @@ impl CustomEndpointFactory for MicFactory {
     }
 }
 
-/// Live processing of the microphone. Dropping it stops capture and the worker.
+/// Live processing of the microphone. Dropping it stops the worker.
 struct MicConsumer {
     events: mpsc::UnboundedReceiver<Event>,
     /// `Event::Lost` was sent; the stream ends.
@@ -127,7 +125,7 @@ struct MicConsumer {
 }
 
 impl MicConsumer {
-    /// The cpal stream must stay on the thread that opened it, so the worker opens it and reports back.
+    /// The models load on the worker, which reports back once it listens.
     async fn start(config: MicConfig, link: Arc<MicLink>) -> Result<Self, Error> {
         let (ready_tx, ready) = oneshot::channel();
         let (tx, events) = mpsc::unbounded_channel();
@@ -136,16 +134,19 @@ impl MicConsumer {
         let worker = std::thread::Builder::new()
             .name("pal-audio".into())
             .spawn(move || {
-                let opened = capture::start(config.device.as_deref()).and_then(|(capture, ring)| {
+                let capture = link.capture.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let opened = capture.ok_or_else(|| Error::Audio("no microphone".into())).and_then(|mut capture| {
+                    // Recorded while the app was loading.
+                    capture.clear();
                     let echo = link.echo.lock().unwrap_or_else(|e| e.into_inner()).take();
                     let core = Core::new(&config, capture.sample_rate, link.clone(), echo)?;
                     let _ = link.device.set(capture.device_name.clone());
-                    Ok((capture, ring, core))
+                    Ok((capture, core))
                 });
                 match opened {
-                    Ok((capture, ring, core)) => {
+                    Ok((capture, core)) => {
                         let _ = ready_tx.send(Ok(()));
-                        worker(core, ring, tx, &stop_w, &capture.failed, &link);
+                        worker(core, capture, tx, &stop_w, &link);
                     }
                     Err(e) => drop(ready_tx.send(Err(e))),
                 }
@@ -184,28 +185,21 @@ impl MessageConsumer for MicConsumer {
     }
 }
 
-fn worker(
-    mut core: Core,
-    mut ring: rtrb::Consumer<f32>,
-    tx: mpsc::UnboundedSender<Event>,
-    stop: &AtomicBool,
-    failed: &AtomicBool,
-    link: &MicLink,
-) {
+fn worker(mut core: Core, mut capture: Capture, tx: mpsc::UnboundedSender<Event>, stop: &AtomicBool, link: &MicLink) {
     let mut buf = Vec::with_capacity(TARGET_RATE as usize);
     let mut emit = |e| drop(tx.send(e));
     // A closed channel: the consumer is gone, or its start was given up before it was ready.
     while !stop.load(Ordering::Relaxed) && !tx.is_closed() {
-        let n = ring.slots();
+        let n = capture.samples.slots();
         if n == 0 {
-            if failed.load(Ordering::Relaxed) {
-                eprintln!("llm_pal: the input stream ended");
+            if capture.failed() {
+                eprintln!("llm_pal: the audio streams ended");
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
             continue;
         }
-        let Ok(chunk) = ring.read_chunk(n) else { continue };
+        let Ok(chunk) = capture.samples.read_chunk(n) else { continue };
         let (a, b) = chunk.as_slices();
         buf.clear();
         buf.extend_from_slice(a);
