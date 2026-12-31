@@ -3,8 +3,8 @@
 
 use std::path::PathBuf;
 
-use pal::hear::event::{Event, Segment};
-use pal::hear::mic::{MicConfig, process_samples};
+use pal::modules::audio_in::event::{Event, Segment};
+use pal::modules::audio_in::{Config, process_samples};
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -22,8 +22,8 @@ fn recording(extra_silence_s: usize) -> (Vec<f32>, u32) {
     (samples, rate)
 }
 
-fn mic_config(smart_turn: bool) -> MicConfig {
-    MicConfig {
+fn mic_config(smart_turn: bool) -> Config {
+    Config {
         vad_model: models().join("silero_vad.onnx"),
         turn_model: smart_turn.then(|| models().join("smart-turn-v3.2-cpu.onnx")),
         drop_echo: false,
@@ -67,8 +67,8 @@ mod ollama {
 
     use mq_bridge::models::Endpoint;
     use mq_bridge::{CanonicalMessage, Publisher, StreamCaller};
-    use pal::think::local_llm::{Message, Role};
-    use pal::think::remote_llm::{Provider, RemoteConfig};
+    use pal::modules::llm::remote_llm::{Provider, RemoteConfig};
+    use pal::modules::llm::{Message, Role};
     use pal::transport::{CORRELATION_ID, End, Token};
     use tokio::runtime::Runtime;
 
@@ -118,7 +118,7 @@ mod ollama {
             let mut reply = self.runtime.block_on(self.call.start(turn, request)).unwrap();
             let last = loop {
                 let message = self.runtime.block_on(reply.next()).expect("a last token").into_message();
-                let token = Token::from_message(&message);
+                let token = Token::from_message(&message).unwrap();
                 if token.end.is_some() {
                     break token;
                 }
@@ -206,29 +206,29 @@ mod models {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
 
-    use pal::hear::stt;
+    use pal::modules::llm::local_llm::{LlmConfig, LocalLlm};
+    use pal::modules::persona::{DEFAULT_NAME, Persona};
+    use pal::modules::stt::Parakeet;
     use pal::think::language::Language;
-    use pal::think::local_llm::{LlmConfig, LocalLlm};
-    use pal::think::persona::{DEFAULT_NAME, Persona};
     use pal::think::prosody_tags::{self, ProsodyTags};
 
     use super::*;
 
     /// Transcribes on a runtime of its own, like the app does.
     struct Stt {
-        rt: tokio::runtime::Runtime,
-        caller: mq_bridge::Caller,
+        _rt: tokio::runtime::Runtime,
+        parakeet: Parakeet,
     }
 
     impl Stt {
         fn new() -> Self {
             let rt = tokio::runtime::Runtime::new().unwrap();
-            let caller = pal::transport::start_stt(rt.handle(), &models().join("parakeet-tdt-0.6b-v3")).unwrap();
-            Self { rt, caller }
+            let parakeet = Parakeet::start(rt.handle(), &models().join("parakeet-tdt-0.6b-v3")).unwrap();
+            Self { _rt: rt, parakeet }
         }
 
         fn transcribe(&self, pcm: &[f32]) -> String {
-            self.rt.block_on(stt::transcribe(&self.caller, pcm)).unwrap()
+            self.parakeet.transcribe(pcm).unwrap()
         }
     }
 
@@ -263,10 +263,11 @@ mod models {
         let mut pooled = 0;
         for line in include_str!("pool_lines_de.txt").lines().filter(|l| !l.trim().is_empty()) {
             let canned = persona.joke(line).map(|r| ("joke", r)).or_else(|| persona.quip(line).map(|r| ("quip", r)));
-            let before =
-                canned.unwrap_or_else(|| ("model", llm.reply(&persona.messages(line), &never, &mut |_| {}).unwrap()));
+            let before = canned.unwrap_or_else(|| {
+                ("model", llm.reply(&persona.messages(&Vec::new(), line), &never, &mut |_| {}).unwrap())
+            });
             eprintln!("\n{line}\n  before ({}): {}", before.0, before.1);
-            match persona.pooled(line) {
+            match persona.pooled(&Vec::new(), line) {
                 Some(reply) if before.0 == "model" => {
                     pooled += 1;
                     eprintln!("  now    (pool): {reply}");
@@ -287,17 +288,18 @@ mod models {
         let model = LocalLlm::new(&models().join("granite-3.3-2b-instruct-Q4_K_M.gguf"), LlmConfig::default()).unwrap();
         let mut llm = model.session().unwrap();
         eprintln!("llm load {} ms", t.elapsed().as_millis());
-        let mut persona = Persona::kitt(Language::German, DEFAULT_NAME);
+        let persona = Persona::kitt(Language::German, DEFAULT_NAME);
+        let mut history = Vec::new();
         let mut tags = ProsodyTags::default();
         let never = AtomicBool::new(false);
         for (turn, seg) in segments().into_iter().enumerate() {
-            let line = Persona::user_line(
+            let line = prosody_tags::user_line(
                 &stt.transcribe(&seg.pcm),
                 &prosody_tags::format(&tags.tag(&seg.features), Language::German),
             );
             let t = Instant::now();
             let mut first = None;
-            let reply = llm.reply(&persona.messages(&line), &never, &mut |_| {
+            let reply = llm.reply(&persona.messages(&history, &line), &never, &mut |_| {
                 first.get_or_insert(t.elapsed().as_millis());
             });
             let reply = reply.unwrap();
@@ -305,13 +307,13 @@ mod models {
             eprintln!("{line}\n  -> {reply}  (first {first} ms, all {all} ms, read {read} prompt tokens)");
             assert!(!reply.is_empty() && !reply.contains("think") && reply.chars().count() < 400, "{reply:?}");
             assert!(turn == 0 || read < 80, "later turns reuse the cached prompt, but read {read} tokens");
-            persona.remember(line, reply);
+            history.push((line, reply));
         }
 
         let cancel = AtomicBool::new(false);
         let mut pieces = 0;
         let reply = llm
-            .reply(&persona.messages("Erzähl mir eine sehr lange Geschichte."), &cancel, &mut |_| {
+            .reply(&persona.messages(&history, "Erzähl mir eine sehr lange Geschichte."), &cancel, &mut |_| {
                 pieces += 1;
                 if pieces == 3 {
                     cancel.store(true, Ordering::Relaxed);
@@ -329,14 +331,18 @@ mod reply {
     use std::time::{Duration, Instant};
 
     use mq_bridge::blocking_handler::HandlerContext;
-    use mq_bridge::models::Endpoint;
-    use mq_bridge::{Caller, CanonicalMessage, Handled, Route};
+    use mq_bridge::{CanonicalMessage, Handled};
 
-    use pal::speak::tts::{self, PocketSpeaker};
-    use pal::think::brain::Model;
+    use pal::app::wiring::{self, Parts, Running};
+    use pal::modules::audio_in::Nothing;
+    use pal::modules::audio_out::Capture;
+    use pal::modules::llm::{Brain, Model};
+    use pal::modules::memory::History;
+    use pal::modules::persona::{DEFAULT_NAME, Persona};
+    use pal::modules::stt::Scripted;
+    use pal::modules::tts::{self, Speech, Voice};
     use pal::think::language::Language;
-    use pal::think::persona::{DEFAULT_NAME, Persona};
-    use pal::transport::{self, Input, Parts, Spoken, Transport};
+    use pal::transport::{Input, Spoken, Transport};
 
     use super::*;
 
@@ -345,41 +351,43 @@ mod reply {
 
     /// Pal with a silent microphone and no STT; the reports that reach `[pal.inbox]` come out in place of the
     /// conversation, which is the test itself, with the `Transport`.
-    fn deploy(
-        rt: &tokio::runtime::Runtime,
-        speaker: &PocketSpeaker,
-        persona: &Persona,
-    ) -> (Transport, Receiver<Spoken>) {
-        let none = Route::new(Endpoint::new_memory("test.stt", 1), Endpoint::new_response())
-            .with_handler(|_: CanonicalMessage| async { Ok(Handled::Ack) });
+    fn deploy(rt: &tokio::runtime::Runtime, voice: &Voice, persona: Persona) -> (Running, Transport, Receiver<Spoken>) {
+        let granite = models().join("granite-3.3-2b-instruct-Q4_K_M.gguf");
+        let (model, thread) = Model::start(&granite, persona.fixed_messages()).unwrap();
         let parts = Parts {
-            mic: Endpoint::new_memory("test.mic", 1),
-            stt: rt.block_on(Caller::deploy("test_stt", none)).unwrap(),
-            model: Some(
-                Model::start(&models().join("granite-3.3-2b-instruct-Q4_K_M.gguf"), persona.fixed_messages()).unwrap(),
-            ),
-            server: None,
-            speaker: speaker.clone(),
-            language: LANG,
+            normalize_spaces: None,
+            party: None,
+            memory: Box::new(History::default()),
+            persona,
+            audio_in: Box::new(Nothing::default()),
+            stt: Box::new(Scripted::default()),
+            llm: Box::new(Brain::new(Some(model), None)),
+            model: Some(thread),
+            tts: Box::new(Speech::new(voice.clone(), LANG)),
+            voice: voice.clone(),
+            audio_out: Box::new(Capture::default()),
         };
         let (transport_tx, transport) = channel();
         let (tx, rx) = channel();
-        transport::deploy(rt.handle(), parts, move |t| {
+        let running = wiring::deploy(rt.handle(), parts, move |t| {
             transport_tx.send(t).unwrap();
             Ok(move |msg: CanonicalMessage, _: &HandlerContext| {
                 match Input::from_message(&msg) {
                     // Playback, not the reply routes: this test checks what is queued.
-                    Some(Input::Spoken(Spoken::Audible { .. } | Spoken::Quiet)) => {}
-                    Some(Input::Spoken(s)) => drop(tx.send(s)),
-                    Some(Input::Event(e)) => panic!("no microphone, but {e:?}"),
-                    Some(Input::Typed(line)) => panic!("nothing typed, but {line}"),
-                    None => {}
+                    Ok(Input::Tick | Input::Spoken(Spoken::Audible { .. } | Spoken::Ended { .. })) => {}
+                    Ok(Input::Spoken(s)) => drop(tx.send(s)),
+                    Ok(Input::Event(Event::Opened { .. } | Event::Live)) => {}
+                    Ok(Input::Event(e)) => panic!("no microphone, but {e:?}"),
+                    Ok(Input::Transcribed { .. }) => panic!("nothing to transcribe"),
+                    Ok(Input::Overheard { .. } | Input::Quiet { .. }) => panic!("no party"),
+                    Ok(Input::Typed(line)) => panic!("nothing typed, but {line}"),
+                    Err(e) => panic!("{e}"),
                 }
                 Ok(Handled::Ack)
             })
         })
         .unwrap();
-        (transport.recv().unwrap(), rx)
+        (running, transport.recv().unwrap(), rx)
     }
 
     fn spoken(t: &Receiver<Spoken>, timeout: Duration) -> Option<Spoken> {
@@ -391,7 +399,7 @@ mod reply {
         let mut said = Vec::new();
         loop {
             match spoken(t, LONG).expect("turn finishes") {
-                Spoken::Said { turn: of, text, at } if of == turn => said.push((at, text)),
+                Spoken::Said { turn: of, text, at, .. } if of == turn => said.push((at, text)),
                 Spoken::Done { turn: of } if of == turn => return said,
                 Spoken::Failed { turn: of, error } if of == turn => panic!("{error}"),
                 other => assert!(!matches!(other, Spoken::Said { .. }), "stale {other:?}"),
@@ -405,66 +413,66 @@ mod reply {
     }
 
     #[test]
-    #[ignore = "needs models/ and a speaker"]
+    #[ignore = "needs models/"]
     fn reply_routes_handle_every_kind_of_turn() {
         let _llama = llama_turn();
         tts::use_local_files(&models());
-        let speaker = PocketSpeaker::new("juergen", LANG).unwrap();
         let persona = Persona::kitt(LANG, DEFAULT_NAME);
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let (t, inbox) = deploy(&rt, &speaker, &persona);
-        let ask = |q: &str| persona.messages(&Persona::user_line(q, ""));
+        let speaker = Voice::pocket("juergen", LANG, None, wiring::from_tts(rt.handle()).unwrap()).unwrap();
+        let (running, t, inbox) = deploy(&rt, &speaker, persona);
+        let reply = |turn: &str, q: &str, held| t.reply(turn, &[q.to_string()], q, held).unwrap();
 
-        t.prefill(&persona.context()).unwrap();
+        t.prefill().unwrap();
         assert!(matches!(spoken(&inbox, LONG), Some(Spoken::Prefilled)));
 
         let t0 = Instant::now();
-        t.reply("t1", &ask("Was hältst du von Regen?"), false).unwrap();
-        let said = until_done(&inbox, "t1");
+        reply("turn-1", "Was hältst du von Regen?", false);
+        let said = until_done(&inbox, "turn-1");
         assert!(!said.is_empty());
         println!("t1 first sentence after {} ms: {:?}", (said[0].0 - t0).as_millis(), said[0].1);
 
-        t.reply("t2", &ask("Erzähl mir etwas über Autos."), true).unwrap();
+        reply("turn-2", "Erzähl mir etwas über Autos.", true);
         let early = quiet(&inbox, Duration::from_millis(1500));
         assert!(early.iter().all(|s| !matches!(s, Spoken::Said { .. } | Spoken::Done { .. })), "held: {early:?}");
         let released = Instant::now();
-        t.release("t2").unwrap();
-        let said = until_done(&inbox, "t2");
+        t.release("turn-2").unwrap();
+        let said = until_done(&inbox, "turn-2");
         println!("t2 released, first sentence after {} ms", (said[0].0 - released).as_millis());
 
-        t.reply("t3", &ask("Kannst du mir einen Rat geben?"), true).unwrap();
+        reply("turn-3", "Kannst du mir einen Rat geben?", true);
         std::thread::sleep(Duration::from_millis(300));
-        t.discard("t3").unwrap();
-        t.canned("t4", "Das war ein Witz. Ein guter sogar!", false).unwrap();
-        let said = until_done(&inbox, "t4");
-        assert_eq!(said.len(), 2, "{said:?}");
+        t.discard("turn-3").unwrap();
+        reply("turn-4", "Erzähl mir einen Witz.", false);
+        let said = until_done(&inbox, "turn-4");
+        assert!(!said.is_empty());
         let late = quiet(&inbox, Duration::from_millis(500));
         assert!(late.is_empty(), "after discard: {late:?}");
 
-        t.reply("t5", &ask("Was machst du am liebsten? Erzähl ausführlich."), false).unwrap();
+        reply("turn-5", "Was machst du am liebsten? Erzähl ausführlich.", false);
         let deadline = Instant::now() + LONG;
         loop {
-            let left = deadline.checked_duration_since(Instant::now()).expect("t5 says a sentence in time");
+            let left = deadline.checked_duration_since(Instant::now()).expect("turn-5 says a sentence in time");
             match spoken(&inbox, left) {
-                Some(Spoken::Said { turn, .. }) if turn == "t5" => break,
-                Some(Spoken::Done { turn } | Spoken::Failed { turn, .. }) if turn == "t5" => panic!("t5 ended unsaid"),
+                Some(Spoken::Said { turn, .. }) if turn == "turn-5" => break,
+                Some(Spoken::Done { turn } | Spoken::Failed { turn, .. }) if turn == "turn-5" => {
+                    panic!("turn-5 ended unsaid")
+                }
                 _ => {}
             }
         }
         let cut = Instant::now();
-        t.interrupt("t5").unwrap();
+        t.interrupt("turn-5").unwrap();
         let late = quiet(&inbox, Duration::from_millis(1500));
         assert!(late.iter().all(|s| !matches!(s, Spoken::Done { .. })), "after interrupt: {late:?}");
         let said_late = late.iter().filter(|s| matches!(s, Spoken::Said { .. })).count();
         println!(
-            "t5 interrupted; {said_late} sentence(s) slipped through, quiet after {} ms",
+            "turn-5 interrupted; {said_late} sentence(s) slipped through, quiet after {} ms",
             cut.elapsed().as_millis()
         );
         assert_eq!(said_late, 0);
 
         speaker.stop();
-        drop(t);
-        transport::stop_inbox(rt.handle());
-        rt.block_on(Route::stop("test_stt"));
+        drop(running);
     }
 }

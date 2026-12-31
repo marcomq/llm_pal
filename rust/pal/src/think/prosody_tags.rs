@@ -1,6 +1,6 @@
 //! Turns segment prosody into short tags for the LLM prompt, relative to the speaker's running baseline.
 
-use crate::hear::event::Features;
+use crate::modules::audio_in::event::Features;
 
 use crate::think::language::Language;
 
@@ -81,6 +81,11 @@ impl ProsodyTags {
 pub fn format(tags: &[Tag], language: Language) -> String {
     let names = &language.profile().tags;
     tags.iter().map(|&t| format!("[{}]", names[t as usize])).collect::<Vec<_>>().join(" ")
+}
+
+/// The user's line as the model sees it: the transcript, then its tags, so a line that grows keeps its start.
+pub fn user_line(transcript: &str, tags: &str) -> String {
+    if tags.is_empty() { transcript.to_string() } else { format!("{transcript} {tags}") }
 }
 
 #[cfg(test)]

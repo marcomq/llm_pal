@@ -88,3 +88,8 @@ impl Language {
         Self::ALL.into_iter().find(|l| l.code() == code)
     }
 }
+
+/// The lowercase words of `text`, as names are matched against a transcript.
+pub fn tokens(text: &str) -> Vec<String> {
+    text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
+}

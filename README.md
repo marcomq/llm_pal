@@ -21,12 +21,15 @@ Microphone → 16 kHz mono → Silero VAD → Smart Turn (end of turn) → speec
 sentence streaming → Kyutai Pocket TTS.
 
 ```
-rust/pal         the app as one crate (GDExtension `PalNode` in godot.rs)
-  hear/          capture, resampling, echo cancellation, VAD, segmenter, Smart Turn, prosody, STT
-  think/         the conversation, persona, party mode, LLM (local or a server);
+rust/pal         Rust library with an optional Godot adapter (enabled by default)
+  modules/       party: is a line for Pal; memory: the last turns; persona: fixed replies and the prompt;
+                 audio_in: microphone, resampling, echo cancellation, VAD, segmenter, Smart Turn, prosody;
+                 stt: Parakeet; llm: local model or a server;
+                 tts: sentence splitting, numbers as words, Pocket TTS; audio_out: playback
+  think/         prosody tags;
                  think/language/ holds every text, word list and number word per language (de.rs, en.rs)
-  speak/         sentence splitting, numbers as words, Pocket TTS, playback
-  transport.rs   connects the parts over mq-bridge
+  app/           loads the parts a profile names, connects them over mq-bridge (wiring.rs), stops them
+  transport.rs   the conversation's way to the parts, and the messages
   downloader.rs  fetches missing models (sha256-checked), the same on macOS and Android
   platform/      the few things Android needs (desktop.rs is empty)
 rust/pal-tts     Kyutai Pocket TTS in-process (model code from kyutai-labs/pocket-tts, MIT)
@@ -34,6 +37,11 @@ godot/           UI: KITT's voice box; language toggle top right
 generate_voice/  makes a voice of one's own from a recording (separate crate, not part of the app)
 scripts/         make-test-audio.sh (macOS `say`), make-hal-panel.py
 ```
+
+To build the library without Godot, run `cargo build --release -p pal --no-default-features` from `rust/`.
+A host can use `app::Agent` to start, send typed lines, poll events and stop.
+`Profile::voice` opens local audio devices, `Profile::text` needs none. See [the architecture proposal](ARCHITECTURE.md)
+for the planned shared task interface.
 
 ```sh
 ./build.sh setup         # models and a test recording
