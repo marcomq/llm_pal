@@ -17,6 +17,8 @@ pub struct Profile {
     pub pocket_model: &'static str,
     /// Synthesized once at start, so the first real sentence comes fast.
     pub warm_up: &'static str,
+    /// Said once Pal listens; "Michael" stands for the user's name.
+    pub greeting: &'static str,
     /// The built-in character, in the format of a character file (`character.rs`).
     pub character: &'static str,
     /// How to read the prosody tags, added to the prompt of every character.
@@ -85,4 +87,9 @@ impl Language {
     pub fn from_code(code: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|l| l.code() == code)
     }
+}
+
+/// The lowercase words of `text`, as names are matched against a transcript.
+pub fn tokens(text: &str) -> Vec<String> {
+    text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
 }

@@ -1,9 +1,12 @@
 extends Control
 ## Pal's display: KITT's voice box, reacting only to Pal's own voice. L or a tap on the DE/EN label top right
 ## switches the language and restarts Pal.
-## P or a tap on P0/P1 top left switches party mode (Pal answers only "KITT", jokes and silence) and restarts Pal.
+## P or a tap on P0/P1/P2 top left switches the mode and restarts Pal: P0 demo (nobody interrupts Pal), P1 normal,
+## P2 party (Pal answers only "KITT", jokes and silence).
 ## A tap on … (or S) opens the settings; saving them restarts Pal.
 ## A tap on T (or T) opens a field to type a line instead of saying it.
+
+enum Mode { DEMO, NORMAL, PARTY }
 
 const SETTINGS_PATH := "user://settings.cfg"
 const RECORD_AUDIO := "android.permission.RECORD_AUDIO"
@@ -56,7 +59,7 @@ const TEXTS := {
 @onready var status: Label = $Status
 @onready var language: Label = $Language
 @onready var menu: Label = $Menu
-@onready var party: Label = $Party
+@onready var mode: Label = $Mode
 @onready var you: Label = $You
 @onready var reply: Label = $Reply
 @onready var type_button: Label = $TypeButton
@@ -66,7 +69,7 @@ var _cfg := ConfigFile.new()
 var _settings: Settings
 var _removal: ConfirmationDialog
 var _start_note := ""
-var _party := false
+var _mode := Mode.NORMAL
 var _lang := "en"
 var _level := 0.0
 var _phase := 0.0
@@ -87,8 +90,10 @@ func _ready() -> void:
 	_cfg.load(SETTINGS_PATH)
 	_lang = _cfg.get_value("display", "language", "en")
 	language.text = _lang.to_upper()
-	_party = _cfg.get_value("user", "party", false)
-	_show_party()
+	# Before there were three modes, only party mode was saved.
+	var saved := Mode.PARTY if _cfg.get_value("user", "party", false) else Mode.NORMAL
+	_mode = clampi(_cfg.get_value("user", "mode", saved), Mode.DEMO, Mode.PARTY) as Mode
+	_show_mode()
 	typed.text_submitted.connect(_send_typed)
 	_retire_old_model()
 	# Still on trial at launch: the last run never got ready with it, e.g. killed for lack of memory.
@@ -156,7 +161,8 @@ func _start() -> void:
 	pal.smart_turn = OS.get_environment("PAL_SMART_TURN") != "0"
 	pal.barge_in = OS.get_environment("PAL_BARGE_IN") != "0"
 	pal.user_name = Settings.user_name(_cfg)
-	pal.party_mode = _party
+	pal.demo_mode = _mode == Mode.DEMO
+	pal.party_mode = _mode == Mode.PARTY
 	pal.persona_file = _usable_persona()
 	pal.clear_llm_cache = _take_stale_cache()
 	pal.pocket_voice = _usable_voice()
@@ -426,10 +432,10 @@ func _input(event: InputEvent) -> void:
 		_switch_language()
 	elif (pressed_key and key.keycode == KEY_S) or (tapped and menu.get_global_rect().has_point(click.position)):
 		_open_settings()
-	elif (pressed_key and key.keycode == KEY_P) or (tapped and party.get_global_rect().has_point(click.position)):
-		_party = not _party
-		_show_party()
-		_cfg.set_value("user", "party", _party)
+	elif (pressed_key and key.keycode == KEY_P) or (tapped and mode.get_global_rect().has_point(click.position)):
+		_mode = ((_mode + 1) % Mode.size()) as Mode
+		_show_mode()
+		_cfg.set_value("user", "mode", _mode)
 		_cfg.save(SETTINGS_PATH)
 		_restart()
 
@@ -475,5 +481,5 @@ func _restart() -> void:
 	_start()
 
 
-func _show_party() -> void:
-	party.text = "P1" if _party else "P0"
+func _show_mode() -> void:
+	mode.text = "P%d" % _mode

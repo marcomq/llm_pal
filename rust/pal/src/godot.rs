@@ -1,12 +1,13 @@
-//! The app's entry point: Godot's `main.gd` calls `PalNode::start`, which starts the conversation's thread
-//! (`conversation::Agent`). `process` turns its events into Godot signals each frame.
+//! The app's entry point: Godot's `main.gd` calls `PalNode::start`, which builds the `AgentConfig` and hands
+//! it to `app::Runner`. `process` turns Pal's events into Godot signals each frame.
 
-use crate::conversation::{Agent, AgentConfig, AgentEvent, State};
-use crate::speak::fish::FishConfig;
-use crate::think::character::Character;
+use crate::app::{Agent, AgentConfig, Llm, Profile, Runner};
+use crate::conversation::{AgentEvent, State};
+use crate::modules::llm::remote_llm::{Provider, RemoteConfig};
+use crate::modules::persona::DEFAULT_NAME;
+use crate::modules::persona::character::Character;
+use crate::modules::tts::fish::FishConfig;
 use crate::think::language::Language;
-use crate::think::persona::DEFAULT_NAME;
-use crate::think::remote_llm::{Provider, RemoteConfig};
 use godot::classes::{INode, Node};
 use godot::prelude::*;
 
@@ -16,29 +17,15 @@ struct PalExtension;
 unsafe impl ExtensionLibrary for PalExtension {
     fn on_stage_init(stage: godot::init::InitStage) {
         if stage == godot::init::InitStage::Scene {
-            crate::platform::init_log();
-            init_tracing();
+            crate::init_logging();
         }
     }
-}
-
-/// Tracing to stderr, filtered like `RUST_LOG` (e.g. `pal=debug,mq_bridge=debug`; see `platform::log_filter`);
-/// without a filter it stays silent.
-fn init_tracing() {
-    use tracing_subscriber::EnvFilter;
-    use tracing_subscriber::filter::LevelFilter;
-    let filter =
-        EnvFilter::builder().with_default_directive(LevelFilter::OFF.into()).parse_lossy(crate::platform::log_filter());
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).with_ansi(false).with_writer(std::io::stderr).try_init();
 }
 
 #[derive(GodotClass)]
 #[class(base = Node)]
 pub struct PalNode {
-    agent: Option<Agent>,
-    /// The stopped agent until its thread has finished, and a `start` (model dir) waiting for that.
-    stopping: Option<Agent>,
-    pending_start: Option<GString>,
+    pal: Runner,
     /// Pocket TTS voice, spoken in `language`; takes effect on `start`.
     #[export]
     pocket_voice: GString,
@@ -94,6 +81,10 @@ pub struct PalNode {
     /// effect on `start`.
     #[export]
     party_mode: bool,
+    /// Pal speaks every reply to its end and drops talk he can't keep up with; turns `barge_in` off. Takes
+    /// effect on `start`.
+    #[export]
+    demo_mode: bool,
     base: Base<Node>,
 }
 
@@ -101,9 +92,7 @@ pub struct PalNode {
 impl INode for PalNode {
     fn init(base: Base<Node>) -> Self {
         Self {
-            agent: None,
-            stopping: None,
-            pending_start: None,
+            pal: Runner::default(),
             pocket_voice: "juergen".into(),
             fish_api_key: GString::new(),
             fish_voice_id: GString::new(),
@@ -123,18 +112,13 @@ impl INode for PalNode {
             llm_effort: GString::new(),
             llm_fallback: false,
             party_mode: false,
+            demo_mode: false,
             base,
         }
     }
 
     fn process(&mut self, _delta: f64) {
-        if self.stopping.as_ref().is_some_and(Agent::is_finished) {
-            self.stopping = None;
-            if let Some(model_dir) = self.pending_start.take() {
-                self.start(model_dir);
-            }
-        }
-        while let Some(event) = self.agent.as_ref().and_then(Agent::poll) {
+        while let Some(event) = self.pal.poll() {
             let mut s = self.signals();
             match event {
                 AgentEvent::Ready { device } => s.ready_to_listen().emit(&GString::from(&device)),
@@ -186,19 +170,10 @@ impl PalNode {
     #[constant]
     const STOPPED: i32 = State::Stopped as i32;
 
-    /// Starts Pal: builds the `AgentConfig` from the settings and starts the conversation (`Agent::start`).
-    /// After `stop`, the new agent starts once the old one has finished.
+    /// Starts Pal: builds the `AgentConfig` from the settings and starts Pal (`Runner::start`).
     /// Absolute path: `model_dir` holds the models; missing ones are downloaded first.
     #[func]
     fn start(&mut self, model_dir: GString) {
-        if self.stopping.is_some() {
-            self.pending_start = Some(model_dir);
-            return;
-        }
-        let dir = std::path::PathBuf::from(model_dir.to_string());
-        if std::mem::take(&mut self.clear_llm_cache) {
-            let _ = crate::downloader::remove_llm_caches(&dir).inspect_err(|e| eprintln!("llm_pal: {e}"));
-        }
         let Some(language) = Language::from_code(&self.language.to_string()) else {
             let message = format!("unknown language {}", self.language);
             self.signals().failed().emit(&message);
@@ -225,30 +200,30 @@ impl PalNode {
             voice_id: self.fish_voice_id.to_string(),
             model: self.fish_model.to_string(),
         });
-        self.agent = Some(Agent::start(AgentConfig {
-            model_dir: dir,
+        let clear_llm_cache = std::mem::take(&mut self.clear_llm_cache);
+        self.pal.start(AgentConfig {
+            profile: Profile::voice(Llm::Model),
+            model_dir: model_dir.to_string().into(),
             smart_turn: self.smart_turn,
             stt_model: self.stt_model.to_string(),
             llm_model: self.llm_model.to_string(),
+            clear_llm_cache,
             voice: self.pocket_voice.to_string(),
             fish,
-            barge_in: self.barge_in,
+            barge_in: self.barge_in && !self.demo_mode,
             language,
             user_name: if user_name.trim().is_empty() { DEFAULT_NAME.into() } else { user_name },
             remote,
             fallback: self.llm_fallback,
             party: self.party_mode,
+            demo: self.demo_mode,
             persona: (!self.persona_file.is_empty()).then(|| self.persona_file.to_string().into()),
-        }));
+        });
     }
 
     #[func]
     fn stop(&mut self) {
-        self.pending_start = None;
-        if let Some(agent) = self.agent.take() {
-            agent.stop();
-            self.stopping = Some(agent);
-        }
+        self.pal.stop();
     }
 
     /// What is wrong with a character file, empty if it can be used.
@@ -265,7 +240,7 @@ impl PalNode {
     #[func]
     fn voice_error(path: GString) -> GString {
         let path = std::path::PathBuf::from(path.to_string());
-        crate::speak::voice_file::check(&path).err().unwrap_or_default().as_str().into()
+        crate::modules::tts::voice_file::check(&path).err().unwrap_or_default().as_str().into()
     }
 
     /// The built-in character as a text file to edit.
@@ -287,28 +262,25 @@ impl PalNode {
     /// One of the state constants.
     #[func]
     fn state(&self) -> i32 {
-        if self.pending_start.is_some() {
-            return State::Loading as i32;
-        }
-        self.agent.as_ref().map_or(State::Stopped, Agent::state) as i32
+        self.pal.state() as i32
     }
 
     /// Bytes of the running model download so far, 0 without one.
     #[func]
     fn downloaded_bytes(&self) -> i64 {
-        self.agent.as_ref().map_or(0, |agent| agent.download().0 as i64)
+        self.pal.running().map_or(0, |agent| agent.download().0 as i64)
     }
 
     /// Size of the running model download, 0 without one or if a server doesn't tell it.
     #[func]
     fn download_bytes(&self) -> i64 {
-        self.agent.as_ref().map_or(0, |agent| agent.download().1 as i64)
+        self.pal.running().map_or(0, |agent| agent.download().1 as i64)
     }
 
     /// Answers a typed line as if the user had said it.
     #[func]
     fn type_line(&self, text: GString) {
-        if let Some(agent) = &self.agent {
+        if let Some(agent) = self.pal.running() {
             agent.type_line(&text.to_string());
         }
     }
@@ -316,12 +288,12 @@ impl PalNode {
     /// True while the user's speech is heard.
     #[func]
     fn hearing(&self) -> bool {
-        self.agent.as_ref().is_some_and(Agent::hearing)
+        self.pal.running().is_some_and(Agent::hearing)
     }
 
     /// Level of Pal's voice, 0..1.
     #[func]
     fn level(&self) -> f32 {
-        self.agent.as_ref().map_or(0.0, Agent::level)
+        self.pal.running().map_or(0.0, Agent::level)
     }
 }

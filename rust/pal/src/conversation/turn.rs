@@ -3,40 +3,38 @@
 //!
 //! ```text
 //! cue          Pause → reply prepared but held, Segment → answered, BargeIn → voice paused (barge_in.rs)
-//! turn         transcribe; an unfinished sentence waits first                       (unfinished.rs)
-//!   answer     canned reply or prompt line, or silence in party mode               (answer.rs)
+//! turn         asks for the transcript                                              (transcript.rs)
+//!   understood an unfinished sentence waits first                                   (unfinished.rs)
+//!   answer     asks for the reply, unless party mode took it for room talk         (answer.rs)
 //!   start      transport.reply → Phase::Replying
 //! follow       one report or event while the reply runs                            (follow.rs)
 //! done         timing, history, prefill for the next turn
 //! ```
 
-use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use super::answer::{Prepared, Reply};
+use super::answer::{Prepared, Words};
+use super::transcript::Then;
 use super::unfinished::{UNFINISHED_WAIT, waits_for_more};
-use super::{AgentEvent, Conversation, Phase, State};
-use crate::hear::event::{Event, Segment};
+use super::{AgentEvent, Conversation, MAX_LAG, Phase};
+use crate::modules::audio_in::event::{Event, Segment};
+use crate::modules::party;
 use crate::think::prosody_tags::ProsodyTags;
-use crate::transport::Input;
+use crate::transport::{Input, turn_id};
 
 impl Conversation {
     /// What the input asks Pal to answer, if anything. A reply to a pause is prepared but held back until the
     /// segment really ends.
-    pub(super) fn cue(&mut self, input: Option<Input>) -> Option<Cue> {
-        let speaking = self.speaking();
-        if let Some(party) = &mut self.party
-            && input.is_none()
-            && !speaking
-            && !self.mic.in_speech.load(Ordering::Relaxed)
-        {
-            let talk = party.quiet()?;
-            return Some(Cue::Silence { prompt: party.prompt(&talk), talk });
-        }
-        let (mut seg, early) = match input? {
+    pub(super) fn cue(&mut self, input: Input) -> Option<Cue> {
+        let (mut seg, early) = match input {
+            // Someone may have begun to speak since; then party mode reports the next silence.
+            Input::Quiet { talk, prompt } if !self.speaking() && !self.hearing => {
+                return Some(Cue::Silence { talk, prompt });
+            }
             Input::Event(Event::SpeechStart { .. }) => {
-                if let Some(party) = &mut self.party {
-                    party.speech();
+                self.speech_started();
+                if self.starts_barge_in() {
+                    self.pause_for_barge_in();
                 }
                 return None;
             }
@@ -48,8 +46,20 @@ impl Conversation {
             }
             Input::Event(Event::Pause(seg)) => (seg, true),
             Input::Event(Event::Segment(seg)) => (seg, false),
-            Input::Event(Event::Resume | Event::Lost) | Input::Spoken(_) | Input::Typed(_) => return None,
+            Input::Tick
+            | Input::Event(Event::Resume | Event::Hearing(_) | Event::Opened { .. } | Event::Live | Event::Lost)
+            | Input::Spoken(_)
+            | Input::Transcribed { .. }
+            | Input::Overheard { .. }
+            | Input::Quiet { .. }
+            | Input::Typed(_) => {
+                return None;
+            }
         };
+        if self.too_late() || (self.cfg.demo && seg.forced_split) {
+            self.drop_speech(early);
+            return None;
+        }
         if let Some(before) = &self.carry {
             seg.pcm = [before.as_slice(), &seg.pcm].concat();
         }
@@ -64,49 +74,69 @@ impl Conversation {
     }
 
     pub(super) fn turn(&mut self, cue: Cue) -> Phase {
-        self.shared.set(State::Thinking);
-        let t0 = Instant::now();
+        let t0 = self.now();
         if let Some(t) = self.timing.take() {
             t.finish(None, &|e| self.send(e));
         }
-        let (seg, early) = match cue {
+        match cue {
             Cue::Silence { talk, prompt } => {
                 let tags_before = self.tags.clone();
                 let p = self.silence(talk, prompt, t0);
-                return self.start(p, t0, tags_before);
+                self.start(p, t0, tags_before)
             }
-            Cue::Speech(seg, early) => (seg, early),
-        };
-        let Some((text, text_at)) = self.transcribe(&seg, early) else { return Phase::Listening };
-        self.understood(seg, early, text, t0, text_at)
+            Cue::Speech(seg, early) => self.transcribe(Then::Answer { seg, early, t0 }),
+        }
+    }
+
+    /// The transcript of the speech to answer is there.
+    pub(super) fn turn_heard(&mut self, seg: Segment, early: bool, t0: Instant, words: Option<Words>) -> Phase {
+        let Some(words) = words else { return Phase::Listening };
+        if self.too_late() {
+            self.drop_speech(early);
+            return Phase::Listening;
+        }
+        self.understood(seg, early, words, t0)
+    }
+
+    /// How long ago the input being handled was sent.
+    fn lag(&self) -> Duration {
+        self.now().saturating_duration_since(self.sent_at)
+    }
+
+    /// Tells party mode, also if the news waited for a transcript.
+    pub(super) fn speech_started(&self) {
+        self.tell_party(party::In::SpeechStarted { ms_ago: self.lag().as_millis() as u64 });
+    }
+
+    /// Demo mode: the input waited, or its transcription took, longer than `MAX_LAG`.
+    fn too_late(&self) -> bool {
+        self.cfg.demo && self.lag() > MAX_LAG
+    }
+
+    /// Demo mode: the room's talk came faster than Pal could follow, or without a break.
+    fn drop_speech(&mut self, early: bool) {
+        eprintln!("llm_pal: talk dropped after {} ms", self.lag().as_millis());
+        self.carry = None;
+        if !early {
+            self.send(AgentEvent::Ignored);
+        }
     }
 
     /// The transcript is there: an unfinished sentence waits for more, anything else is answered.
-    pub(super) fn understood(
-        &mut self,
-        seg: Segment,
-        early: bool,
-        text: String,
-        t0: Instant,
-        text_at: Instant,
-    ) -> Phase {
-        let stt_ms = text_at.duration_since(t0).as_millis();
-        if !early && waits_for_more(&text, seg.turn_complete, self.cfg.language) {
-            return Phase::Unfinished { until: text_at + UNFINISHED_WAIT, seg, text, t0, stt_ms, text_at };
+    pub(super) fn understood(&mut self, seg: Segment, early: bool, words: Words, t0: Instant) -> Phase {
+        if !early && waits_for_more(&words.text, seg.turn_complete, self.cfg.language) {
+            return Phase::Unfinished { until: words.at + UNFINISHED_WAIT, seg, words, t0 };
         }
-        self.answer(seg, early, text, t0, stt_ms, text_at)
+        self.answer(seg, early, words, t0)
     }
 
-    /// Sends the reply into the reply routes; a reply to a pause stays held until the speech ends.
+    /// Asks for the reply; a reply to a pause stays held until the speech ends.
     pub(super) fn start(&mut self, p: Prepared, t0: Instant, tags_before: ProsodyTags) -> Phase {
         self.turns += 1;
-        let id = format!("turn-{}", self.turns);
+        let id = turn_id(self.turns);
         self.last_reply = None;
-        let started = match &p.reply {
-            Reply::Canned(canned) => self.transport.canned(&id, canned, p.early),
-            Reply::Model(prompt) => self.transport.reply(&id, &self.persona.messages(prompt), p.early),
-        };
-        if let Err(e) = started {
+        self.tell_party(party::In::Answered);
+        if let Err(e) = self.transport.reply(&id, &p.said, &p.line, p.early) {
             eprintln!("llm_pal: {e}");
             self.tags = tags_before;
             return Phase::Listening;
@@ -117,7 +147,7 @@ impl Conversation {
             p,
             ending: None,
             t0,
-            sent_at: Instant::now(),
+            sent_at: self.now(),
             tags_before,
             spoken: Vec::new(),
             first_piece: None,
@@ -128,8 +158,16 @@ impl Conversation {
 
     /// The reply is through: logs its timing, keeps it in the history and warms the LLM for the next turn.
     pub(super) fn done(&mut self, t: Turn) -> Phase {
+        let now = self.now();
         let ended = t.p.ended.unwrap_or(t.t0);
         let reply = t.spoken.join(" ");
+        if let Err(e) = self.transport.remember(&t.id, &t.p.line, &reply) {
+            eprintln!("llm_pal: {e}");
+        }
+        self.tell_party(party::In::Replied {
+            question: reply.trim_end().ends_with('?'),
+            voice_active: self.speaking(),
+        });
         let timing = Timing {
             turn: t.id,
             ended,
@@ -140,44 +178,46 @@ impl Conversation {
                 ("first token", t.first_piece),
                 ("first sentence", t.first_sentence),
             ],
-            reply: reply.clone(),
-            stt_ms: t.p.stt_ms,
-            total_ms: ended.elapsed().as_millis(),
+            reply,
+            stt_ms: t.p.text_at.saturating_duration_since(t.t0).as_millis(),
+            total_ms: now.saturating_duration_since(ended).as_millis(),
         };
         match t.first_audio {
             Some(audio) => timing.finish(Some(audio), &|e| self.send(e)),
+            None if !self.speaking() => timing.finish(None, &|e| self.send(e)),
             None => self.timing = Some(timing),
         }
-        let voice_playing = self.speaking();
-        if let Some(party) = &mut self.party {
-            party.replied(&reply, voice_playing);
-        }
-        if self.persona.remember(t.p.line, reply) {
-            self.last_reply = Some(t.spoken);
-        }
-        if let Err(e) = self.transport.prefill(&self.persona.context()) {
+        self.last_reply = Some(t.spoken);
+        if let Err(e) = self.transport.prefill() {
             eprintln!("llm_pal: {e}");
         }
         Phase::Listening
     }
 
-    /// A sentence of `turn` began to play at `at`: counted for a barge-in, the first one ends the turn's timing.
-    pub(super) fn audible(&mut self, turn: &str, at: Instant) {
-        self.mic.output_active.store(true, Ordering::Relaxed);
-        if self.heard.0 == turn {
-            self.heard.1 += 1;
+    /// A sentence of `turn` began to play: counted for a barge-in. The first that can be heard ends the turn's timing.
+    pub(super) fn audible(&mut self, turn: &str, sentence: u64, at: Option<Instant>) {
+        if !self.voice.contains(&sentence) {
             return;
         }
-        self.heard = (turn.to_string(), 1);
+        if self.heard.0 != turn {
+            self.heard = (turn.to_string(), 0);
+        }
+        self.heard.1 += 1;
+        let Some(at) = at else { return };
         if let Phase::Replying(t) = &mut self.phase
             && t.id == turn
         {
-            t.first_audio = Some(at);
+            t.first_audio.get_or_insert(at);
         } else if self.timing.as_ref().is_some_and(|t| t.turn == turn)
             && let Some(t) = self.timing.take()
         {
             t.finish(Some(at), &|e| self.send(e));
         }
+    }
+
+    /// The voice has begun with the reply of `t`.
+    pub(super) fn begun(&self, t: &Turn) -> bool {
+        self.heard.0 == t.id
     }
 
     /// The turn is dropped unheard: the routes discard it and the prosody tags forget it. If it answered a pause, the
@@ -186,11 +226,10 @@ impl Conversation {
         if let Err(e) = self.transport.discard(&t.id) {
             eprintln!("llm_pal: {e}");
         }
-        if let (true, Reply::Model(prompt)) = (t.p.early, &t.p.reply) {
-            let mark = prompt.len() - t.p.line.len() + t.p.text.trim_end().rfind(' ').unwrap_or(0);
-            if let Err(e) = self.transport.read_ahead(&self.persona.messages(prompt), mark) {
-                eprintln!("llm_pal: {e}");
-            }
+        if t.p.early
+            && let Err(e) = self.transport.read_ahead(&t.id, &t.p.text(), &t.p.line)
+        {
+            eprintln!("llm_pal: {e}");
         }
         self.tags = t.tags_before;
         Phase::Listening

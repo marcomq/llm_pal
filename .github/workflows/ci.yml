@@ -25,6 +25,8 @@ jobs:
       - run: cargo fmt -p pal --check
       # Debug profile (opt-level 2 in Cargo.toml); unit tests need no models or sound.
       - run: cargo test -p pal --lib
+      # The model tests don't run here, but they must compile.
+      - run: cargo check -p pal --all-targets
 
   linux:
     runs-on: ubuntu-24.04
@@ -39,3 +41,4 @@ jobs:
         with:
           workspaces: rust
       - run: cargo test -p pal --lib
+      - run: cargo test -p pal --lib --no-default-features

@@ -12,18 +12,22 @@ use std::time::{Duration, Instant};
 
 use mq_bridge::blocking_handler::{BlockingHandler, CancelHandle, HandlerContext, ThreadedHandler};
 use mq_bridge::models::Endpoint;
-use mq_bridge::{Caller, CanonicalMessage, Handled, Publisher, Route};
+use mq_bridge::{CanonicalMessage, Handled, Publisher, Route};
 use tokio::runtime::Runtime;
 
 use super::tests::take_turn;
 use super::*;
-use crate::hear::event::Features;
-use crate::speak::handlers;
-use crate::think::brain::{self, Model};
-use crate::think::persona::DEFAULT_NAME;
-use crate::transport::{End, LLM_IN, LlmRequest, Report, SPEECH, ToSpeaker, Token};
+use crate::app::wiring::{impersonator, rememberer, replier, transcriber};
+use crate::modules::audio_in::{self, event::Features};
+use crate::modules::llm::{self, Brain, Llm, Model};
+use crate::modules::memory::History;
+use crate::modules::persona::{DEFAULT_NAME, Persona};
+use crate::modules::stt::{self, PARAKEET_ROUTE, Parakeet, Stt};
+use crate::modules::tts;
+use crate::transport::{self, End, LLM_IN, MEMORY, PERSONA, Report, SPEECH, STT, Token, Wire};
 
-const ROUTES: [&str; 3] = ["perf_conversation", "perf_llm", "perf_voice"];
+const ROUTES: [&str; 7] =
+    ["perf_conversation", "perf_stt", "perf_llm", "perf_voice", "perf_memory", "perf_persona", PARAKEET_ROUTE];
 const LANG: Language = Language::German;
 const QUESTION: &str = "Erzähl mir etwas über Vulkane in Island.";
 
@@ -31,7 +35,7 @@ const QUESTION: &str = "Erzähl mir etwas über Vulkane in Island.";
 struct Pal {
     rt: &'static Runtime,
     inbox: Publisher,
-    speech: Receiver<(Instant, String, ToSpeaker)>,
+    speech: Receiver<(Instant, tts::In)>,
     prefilled: Receiver<()>,
     events: Receiver<AgentEvent>,
     /// The turns the LLM was asked to answer; the others got a fixed reply (joke, quip, pool).
@@ -52,73 +56,59 @@ struct Measured {
 }
 
 impl Pal {
-    fn start<H: BlockingHandler>(
-        stt: impl FnOnce(&Runtime) -> Caller,
-        llm: impl FnOnce(Report) -> H,
-        model_dir: PathBuf,
-    ) -> Self {
+    fn start(stt: impl FnOnce(&Runtime) -> Stt, llm: Llm) -> Self {
         let (turn, rt) = take_turn();
         let stt = stt(rt);
         let publisher = || rt.block_on(Publisher::new(transport::inbox())).unwrap();
         let (inbox, to_inbox) = (publisher(), publisher());
+        let stt = ThreadedHandler::new(transcriber(stt, Arc::new(publisher()), None));
         let report: Report = Arc::new(move |s: Spoken| drop(rt.block_on(to_inbox.send(s.to_message()))));
 
         let (asked_tx, asked) = channel();
-        let mut llm = llm(report.clone());
+        let to_speech = rt.block_on(transport::publisher(SPEECH)).unwrap();
+        let mut llm = replier(llm, to_speech, report.clone());
         let llm = move |msg: CanonicalMessage, ctx: &HandlerContext| {
-            if let Ok(LlmRequest::Reply { turn, .. }) = LlmRequest::from_message(&msg) {
+            if let Ok(llm::In::Reply { turn, .. }) = llm::In::from_message(&msg) {
                 let _ = asked_tx.send(turn);
             }
             llm.handle(msg, ctx)
         };
-        let to_speech = rt.block_on(transport::publisher(SPEECH)).unwrap();
-        let llm = ThreadedHandler::builder(llm).emit_to("tokens", to_speech).build();
+        let llm = ThreadedHandler::new(llm);
         let (speech_tx, speech) = channel();
-        let mut split = handlers::Split::new(LANG);
+        let mut split = tts::Split::new(LANG);
+        let begun_report = report.clone();
         let voice = ThreadedHandler::new(move |msg: CanonicalMessage, _: &HandlerContext| {
-            let send = |turn: &str, what| drop(speech_tx.send((Instant::now(), turn.to_string(), what)));
-            match ToSpeaker::from_message(&msg) {
-                Some((turn, ToSpeaker::Piece(token))) => {
-                    for sentence in split.sentences(&token, &report) {
-                        send(&turn, ToSpeaker::Piece(Token::piece(&turn, 0, &sentence)));
+            let send = |what| drop(speech_tx.send((Instant::now(), what)));
+            match tts::In::from_message(&msg).unwrap() {
+                tts::In::Token(token) => {
+                    let begun = |at| begun_report(Spoken::FirstPiece { turn: token.turn.clone(), at });
+                    for sentence in split.sentences(&token, begun) {
+                        send(tts::In::Token(Token::piece(&token.turn, 0, &sentence)));
                     }
                     if token.end == Some(End::Failed) {
-                        send(&turn, ToSpeaker::Piece(token));
+                        send(tts::In::Token(token));
                     }
                 }
-                Some((turn, what)) => send(&turn, what),
-                None => {}
+                control => send(control),
             }
             Ok(Handled::Ack)
         });
         let llm_cancel = llm.cancel_handle();
-        let cancels = vec![llm.cancel_handle(), voice.cancel_handle()];
-
-        let cfg = AgentConfig {
-            model_dir,
-            smart_turn: false,
-            stt_model: String::new(),
-            llm_model: String::new(),
-            voice: String::new(),
-            fish: None,
-            barge_in: false,
-            language: LANG,
-            user_name: DEFAULT_NAME.into(),
-            remote: None,
-            fallback: false,
-            party: false,
-            persona: None,
-        };
+        let to = |topic| rt.block_on(transport::publisher(topic)).unwrap();
+        let memory = ThreadedHandler::new(rememberer(Box::new(History::default()), to(PERSONA), report.clone()));
         let persona = Persona::kitt(LANG, DEFAULT_NAME);
+        let persona = ThreadedHandler::new(impersonator(persona, to(LLM_IN), to(SPEECH), report));
+        let cancels = vec![memory.cancel_handle(), persona.cancel_handle(), llm.cancel_handle(), voice.cancel_handle()];
+
+        let cfg = Config { language: LANG, barge_in: false, demo: false };
         let (events_tx, events) = channel();
-        let transport = Transport::without_routes(rt.handle().clone(), stt, cancels);
-        let mut c =
-            Conversation::new(cfg, Arc::default(), events_tx, transport, MicLink::new(None), persona, Instant::now());
+        let transport = rt.block_on(Transport::connect(rt.handle().clone(), cancels, false)).unwrap();
+        let mut c = Conversation::new(cfg, Arc::default(), events_tx, transport, Instant::now());
         c.phase = Phase::Listening;
         let (prefilled_tx, prefilled) = channel();
         let conversation = move |msg: CanonicalMessage, _: &HandlerContext| {
-            let input = Input::from_message(&msg);
-            if matches!(input, Some(Input::Spoken(Spoken::Prefilled))) {
+            let input = Input::from_message(&msg).unwrap();
+            if matches!(input, Input::Spoken(Spoken::Prefilled)) {
                 let _ = prefilled_tx.send(());
             }
             c.handle(input).expect("the conversation goes on");
@@ -128,8 +118,11 @@ impl Pal {
         let deployed = rt.block_on(async {
             let conversation = ThreadedHandler::new(conversation);
             Route::new(transport::inbox(), Endpoint::null()).with_handler(conversation).deploy(ROUTES[0]).await?;
-            Route::new(topic(LLM_IN), Endpoint::null()).with_handler(llm).deploy(ROUTES[1]).await?;
-            Route::new(topic(SPEECH), Endpoint::null()).with_handler(voice).deploy(ROUTES[2]).await
+            Route::new(topic(STT), Endpoint::null()).with_handler(stt).deploy(ROUTES[1]).await?;
+            Route::new(topic(LLM_IN), Endpoint::null()).with_handler(llm).deploy(ROUTES[2]).await?;
+            Route::new(topic(SPEECH), Endpoint::null()).with_handler(voice).deploy(ROUTES[3]).await?;
+            Route::new(topic(MEMORY), Endpoint::null()).with_handler(memory).deploy(ROUTES[4]).await?;
+            Route::new(topic(PERSONA), Endpoint::null()).with_handler(persona).deploy(ROUTES[5]).await
         });
         deployed.unwrap();
         Self { rt, inbox, speech, prefilled, events, asked, llm: llm_cancel, over: RefCell::default(), _turn: turn }
@@ -151,26 +144,33 @@ impl Pal {
         }
         let (mut held, mut waiting) = (None::<String>, Vec::new());
         let (at, turn, sentence) = loop {
-            let (at, turn, what) = self.speech.recv_timeout(Duration::from_secs(120)).expect("a reply");
+            let (at, what) = self.speech.recv_timeout(Duration::from_secs(120)).expect("a reply");
+            let turn = match &what {
+                tts::In::Token(Token { turn, .. })
+                | tts::In::Hold { turn }
+                | tts::In::Release { turn }
+                | tts::In::Discard { turn }
+                | tts::In::Stop { turn } => turn.clone(),
+            };
             if self.over.borrow().contains(&turn) {
                 continue;
             }
             let holding = held.as_ref() == Some(&turn);
             match what {
-                ToSpeaker::Hold => (held, waiting) = (Some(turn), Vec::new()),
-                ToSpeaker::Release if holding => {
+                tts::In::Hold { .. } => (held, waiting) = (Some(turn), Vec::new()),
+                tts::In::Release { .. } if holding => {
                     held = None;
                     if !waiting.is_empty() {
                         break (at, turn, waiting.remove(0));
                     }
                 }
-                ToSpeaker::Discard if holding => {
+                tts::In::Discard { .. } if holding => {
                     held = None;
                     self.over.borrow_mut().insert(turn);
                 }
-                ToSpeaker::Piece(Token { end: None, text, .. }) if holding => waiting.push(text),
-                ToSpeaker::Piece(Token { end: None, text, .. }) => break (at, turn, text),
-                ToSpeaker::Piece(Token { end: Some(End::Failed), text, .. }) => panic!("the reply failed: {text}"),
+                tts::In::Token(Token { end: None, text, .. }) if holding => waiting.push(text),
+                tts::In::Token(Token { end: None, text, .. }) => break (at, turn, text),
+                tts::In::Token(Token { end: Some(End::Failed), text, .. }) => panic!("the reply failed: {text}"),
                 _ => {}
             }
         };
@@ -178,10 +178,10 @@ impl Pal {
         self.over.borrow_mut().insert(turn.clone());
         // Read-aheads after a dropped reply, which came before this reply.
         self.prefilled.try_iter().for_each(drop);
-        self.send(Spoken::Said { turn: turn.clone(), text: sentence.clone(), at }.to_message());
-        self.send(Spoken::Audible { turn: turn.clone(), at }.to_message());
+        self.send(Spoken::Said { turn: turn.clone(), sentence: 1, text: sentence.clone(), at }.to_message());
+        self.send(Spoken::Audible { turn: turn.clone(), sentence: 1, at: Some(at) }.to_message());
         self.send(Spoken::Done { turn: turn.clone() }.to_message());
-        self.send(Spoken::Quiet.to_message());
+        self.send(Spoken::Ended { turn: turn.clone(), sentence: 1 }.to_message());
         self.prefilled.recv_timeout(Duration::from_secs(120)).expect("the LLM reads the turn back in");
         let stt_ms = self.events.try_iter().find_map(|e| match e {
             AgentEvent::TurnDone { stt_ms, .. } => Some(stt_ms),
@@ -224,34 +224,52 @@ fn percentile(sorted: &[Duration], p: usize) -> Duration {
     sorted[(sorted.len() - 1) * p / 100]
 }
 
-/// Without models: STT answers at once, the "model" streams a fixed reply. What is left is what the topics, the
-/// routes and the conversation cost.
+/// STT answers at once and the model streams two sentences word by word.
+fn simulated_pal() -> Pal {
+    let stt = |_: &Runtime| Box::new(stt::Scripted::new(vec![QUESTION.into(); 50])) as Stt;
+    let llm = llm::Scripted::new(vec!["Feuer und Eis. Und Wind.".into(); 50]);
+    Pal::start(stt, Box::new(llm))
+}
+
+#[test]
+fn typed_turns_deliver_ordered_sentences_and_ignore_late_completion() {
+    let pal = simulated_pal();
+    let timeout = Duration::from_secs(2);
+    let mut previous = None;
+    for line in [QUESTION, "Und welche Vulkane gibt es in Italien?"] {
+        pal.send(Input::typed(line));
+        let turn = pal.asked.recv_timeout(timeout).expect("one generation per line");
+        if let Some(old) = previous.replace(turn.clone()) {
+            assert_ne!(old, turn);
+            pal.send(Spoken::Done { turn: old }.to_message());
+        }
+        for (sentence, expected) in [(1, "Feuer und Eis."), (2, "Und Wind.")] {
+            let (at, piece) = pal.speech.recv_timeout(timeout).expect("a sentence");
+            let tts::In::Token(token) = piece else { panic!("expected a sentence") };
+            let id = token.turn;
+            assert_eq!((&id, token.text.as_str()), (&turn, expected));
+            pal.send(Spoken::Said { turn: id.clone(), sentence, text: token.text, at }.to_message());
+            pal.send(Spoken::Audible { turn: id.clone(), sentence, at: Some(at) }.to_message());
+            pal.send(Spoken::Ended { turn: id, sentence }.to_message());
+        }
+        pal.send(Spoken::Done { turn }.to_message());
+        pal.prefilled.recv_timeout(timeout).expect("history updated");
+        let events: Vec<_> = pal.events.try_iter().collect();
+        assert!(
+            matches!(&events[..],
+                [AgentEvent::Heard(heard), AgentEvent::Said(a), AgentEvent::Said(b),
+                 AgentEvent::TurnDone { reply, first_sentence_ms: Some(_), .. }]
+                if heard == line && a == "Feuer und Eis." && b == "Und Wind." && reply == "Feuer und Eis. Und Wind."
+            ),
+            "{events:?}"
+        );
+    }
+}
+
+/// Without models, measure what the topics, the routes and the conversation cost.
 #[test]
 fn the_routes_add_little_to_the_first_answer() {
-    let stt = |rt: &Runtime| {
-        let heard = serde_json::json!({ "text": QUESTION }).to_string();
-        let route = Route::new(Endpoint::new_memory("test.stt", 16), Endpoint::new_response()).with_handler(
-            move |_: CanonicalMessage| {
-                let heard = CanonicalMessage::from(heard.as_str());
-                async move { Ok(Handled::Publish(heard)) }
-            },
-        );
-        rt.block_on(Caller::deploy("test_stt", route)).unwrap()
-    };
-    let llm = |report: Report| {
-        move |msg: CanonicalMessage, ctx: &HandlerContext| {
-            let LlmRequest::Reply { turn, .. } = LlmRequest::from_message(&msg).unwrap() else {
-                report(Spoken::Prefilled);
-                return Ok(Handled::Ack);
-            };
-            for (i, piece) in ["Feuer ", "und Eis. ", "Und Wind."].into_iter().enumerate() {
-                ctx.emit(Token::piece(&turn, i, piece).to_message())?;
-            }
-            ctx.emit(Token::last(&turn, 3, End::Complete, "").to_message())?;
-            Ok(Handled::Ack)
-        }
-    };
-    let pal = Pal::start(stt, llm, PathBuf::new());
+    let pal = simulated_pal();
     let mut firsts: Vec<_> =
         (0..50).map(|_| pal.turn(&[(Duration::ZERO, Event::Segment(segment(1000)))]).first_sentence).collect();
     firsts.sort();
@@ -270,18 +288,18 @@ fn spoken_turns(smart_turn: bool) -> Vec<Vec<(Duration, Event)>> {
     let mut wav = hound::WavReader::open(models().join("../testdata/de_48k.wav")).unwrap();
     let rate = wav.spec().sample_rate;
     let samples: Vec<f32> = wav.samples::<i16>().map(|s| s.unwrap() as f32 / 32768.0).collect();
-    let config = MicConfig {
+    let config = audio_in::Config {
         vad_model: models().join("silero_vad.onnx"),
         turn_model: smart_turn.then(|| models().join("smart-turn-v3.2-cpu.onnx")),
-        device: None,
         drop_echo: false,
     };
     let (mut turns, mut turn, mut last_ms) = (Vec::new(), Vec::new(), None);
-    for event in mic::process_samples(&config, &samples, rate).unwrap() {
+    let device = |e: &Event| matches!(e, Event::Hearing(_) | Event::Opened { .. } | Event::Live);
+    for event in audio_in::process_samples(&config, &samples, rate).unwrap().into_iter().filter(|e| !device(e)) {
         let at_ms = match &event {
             Event::SpeechStart { at_ms } | Event::BargeIn { at_ms } => Some(*at_ms),
             Event::Pause(seg) | Event::Segment(seg) => Some(seg.end_ms + seg.silence_ms),
-            Event::Resume | Event::Lost => None,
+            _ => None,
         };
         let gap = match (turn.is_empty(), last_ms, at_ms) {
             (false, Some(before), Some(at)) => Duration::from_millis(at.saturating_sub(before)),
@@ -323,7 +341,7 @@ fn kind(event: &Event) -> String {
         Event::Pause(s) => format!("Pause({}–{} ms, silence {})", s.start_ms, s.end_ms, s.silence_ms),
         Event::Segment(s) => format!("Segment({}–{} ms, silence {})", s.start_ms, s.end_ms, s.silence_ms),
         Event::Resume => "Resume".into(),
-        Event::Lost => "Lost".into(),
+        Event::Hearing(_) | Event::Opened { .. } | Event::Live | Event::Lost => format!("{event:?}"),
     }
 }
 
@@ -351,9 +369,10 @@ fn time_to_the_first_answer_with_the_models() {
     let persona = Persona::kitt(LANG, DEFAULT_NAME);
     let (model, _thread) =
         Model::start(&models().join("granite-3.3-2b-instruct-Q4_K_M.gguf"), persona.fixed_messages()).unwrap();
-    model.prefill(persona.context(), None).unwrap();
-    let stt = |rt: &Runtime| transport::start_stt(rt.handle(), &models().join("parakeet-tdt-0.6b-v3")).unwrap();
-    let pal = Pal::start(stt, |report| brain::handler(Some(model), None, report), models());
+    model.prefill(persona.context(&Vec::new()), None, &|| false).unwrap();
+    let stt =
+        |rt: &Runtime| Box::new(Parakeet::start(rt.handle(), &models().join("parakeet-tdt-0.6b-v3")).unwrap()) as Stt;
+    let pal = Pal::start(stt, Box::new(Brain::new(Some(model), None)));
     let mut turns = spoken_turns(true);
     let paused = mid_sentence_pause(&turns[1]);
     turns.push(paused);
@@ -392,9 +411,9 @@ fn time_to_the_first_answer_with_the_models() {
 #[test]
 #[ignore = "needs models/ and testdata/"]
 fn transcripts_in_pieces() {
-    use crate::hear::resample::Resampler16k;
-    use crate::hear::segmenter::{SegOut, Segmenter, SegmenterConfig};
-    use crate::hear::vad::{CHUNK, SileroVad};
+    use crate::modules::audio_in::resample::Resampler16k;
+    use crate::modules::audio_in::segmenter::{SegOut, Segmenter, SegmenterConfig};
+    use crate::modules::audio_in::vad::{CHUNK, SileroVad};
 
     let mut wav = hound::WavReader::open(models().join("../testdata/de_48k.wav")).unwrap();
     let rate = wav.spec().sample_rate;
@@ -402,8 +421,8 @@ fn transcripts_in_pieces() {
     let mut pcm = Vec::new();
     Resampler16k::new(rate).unwrap().push(&samples, &mut pcm).unwrap();
     let rt = Runtime::new().unwrap();
-    let stt = transport::start_stt(rt.handle(), &models().join("parakeet-tdt-0.6b-v3")).unwrap();
-    let text = |pcm: &[f32]| rt.block_on(crate::hear::stt::transcribe(&stt, pcm)).unwrap();
+    let stt = Parakeet::start(rt.handle(), &models().join("parakeet-tdt-0.6b-v3")).unwrap();
+    let text = |pcm: &[f32]| stt.transcribe(pcm).unwrap();
     for pause_ms in [250, 150, 100] {
         let mut vad = SileroVad::new(&models().join("silero_vad.onnx")).unwrap();
         let mut segmenter = Segmenter::new(SegmenterConfig { pause_ms, ..SegmenterConfig::default() });
@@ -432,5 +451,4 @@ fn transcripts_in_pieces() {
             }
         }
     }
-    rt.block_on(stt.stop());
 }

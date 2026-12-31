@@ -6,6 +6,7 @@ pub(super) const PROFILE: Profile = Profile {
     code: "en",
     pocket_model: "english",
     warm_up: "Hello.",
+    greeting: "Hello Michael.",
     tag_rule: "What you hear comes from speech recognition and may contain misheard words or punctuation. \
 Read it like a phonetic transcript: if a word makes no sense, take the similar-sounding one that fits, and don't mention the mistake. \
 If you can't make sense of it at all, briefly ask. \
