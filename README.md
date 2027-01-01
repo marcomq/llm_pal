@@ -17,31 +17,78 @@ or built-in voice whose files aren't on the device yet needs internet access onc
 > vain, thirsty and unreliable. It is not affiliated with or endorsed by the rights holders of the original series, and
 > it does not use its footage, music, logos or voices.
 
-Microphone → 16 kHz mono → Silero VAD → Smart Turn (end of turn) → speech segments and prosody → Parakeet TDT (STT, via mq-bridge-onnx) → Gemma 4 E2B or Granite 3.3 2B (llama.cpp) →
-sentence streaming → Kyutai Pocket TTS.
+## Architecture
+
+Pal is also a worked example of a modular, event-driven app in Rust. Everything runs in one process, built from small
+modules that don't know each other. Each has **one input type, one output type and one handler**.
+[mq-bridge](https://crates.io/crates/mq-bridge) carries the messages between them, over in-memory queues.
+
+The way of a reply:
+
+```mermaid
+flowchart LR
+  UI[Godot or another host] -->|typed line| C[conversation]
+  AI[audio_in] -->|speech events| C
+  C <-->|sound, text| STT[stt]
+  C -->|request| PL[pipeline]
+  PL <-->|1. last turns| M[memory]
+  PL <-->|2. character| P[persona]
+  PL -->|3. prompt| L[llm]
+  PL -->|or a fixed reply| T[tts]
+  L -->|tokens| T
+  T -->|sound| AO[audio_out]
+  AO -->|sentence started, ended| C
+  C -->|what to show| UI
+  C -.->|what happened| O[observers]
+```
+
+| Part | Job | Made with |
+|---|---|---|
+| `conversation` | The control center: decides when a turn starts, goes on and ends | |
+| `audio_in` | Microphone → speech events: echo cancellation, speech detection, end of turn, prosody | Silero VAD, Smart Turn |
+| `stt` | Speech → text | Parakeet TDT through mq-bridge-onnx |
+| `party` | Optional: is a line in a full room meant for Pal? | |
+| `pipeline` | The steps to a reply, in order | |
+| `memory` | Adds the last turns to a request | |
+| `persona` | Answers with a fixed reply, or adds the character for the model | |
+| `llm` | Prompt → tokens | Gemma, Granite and others through llama.cpp, or a server |
+| `tts` | Tokens → sentences → sound | Kyutai Pocket TTS, optionally Fish Audio |
+| `audio_out` | Plays the sound and reports what is really heard | |
+| observers | Listen in without a say, such as `statistics`; off in the app | |
+
+What this gives:
+
+- **One place to see it all.** [`app/wiring.rs`](rust/pal/src/app/wiring.rs) connects the modules, below a diagram of
+  every queue. The compiler finds a message without a receiver.
+- **One place that decides.** Modules do their work and report. Only the conversation starts, holds, interrupts and
+  ends replies, so you can cut in, go on after a pause or just say "mhm".
+- **One place for the steps.** What happens between a request and its reply is one `match` in
+  [`modules/pipeline/`](rust/pal/src/modules/pipeline/mod.rs). A new step leaves the conversation as it is.
+- **Listening in is free.** Observers learn what happened, and can neither change nor hold up a reply.
+- **Parts can be swapped.** A profile picks the implementations: microphone or none, local model or scripted
+  replies, loudspeaker or capture. Godot is optional, too.
+- **Tests without models or sound card.** They run from the microphone's events to the samples the device would play.
+  Generated orders of inputs check the rules of a turn.
+- **Easy to extend.** Copy the empty module [`modules/template/`](rust/pal/src/modules/template/mod.rs) and follow the
+  steps in its doc: a topic, a line in the profile and its route. The modules next to it stay as they are.
+
+More: [Architecture](ARCHITECTURE.md) · [Messages](docs/events.md) · [Dispatching](docs/dispatcher.md) ·
+[Write a module](docs/module-development.md) · [Configuration](docs/configuration.md) · [Testing](docs/verification.md)
 
 ```
-rust/pal         Rust library with an optional Godot adapter (enabled by default)
-  modules/       party: is a line for Pal; memory: the last turns; persona: fixed replies and the prompt;
-                 audio_in: microphone, resampling, echo cancellation, VAD, segmenter, Smart Turn, prosody;
-                 stt: Parakeet; llm: local model or a server;
-                 tts: sentence splitting, numbers as words, Pocket TTS; audio_out: playback
-  think/         prosody tags;
-                 think/language/ holds every text, word list and number word per language (de.rs, en.rs)
-  app/           loads the parts a profile names, connects them over mq-bridge (wiring.rs), stops them
-  transport.rs   the conversation's way to the parts, and the messages
-  downloader.rs  fetches missing models (sha256-checked), the same on macOS and Android
-  platform/      the few things Android needs (desktop.rs is empty)
+rust/pal         the app: modules/, conversation/, app/ (profile, loading, wiring), think/language/ (texts per language)
 rust/pal-tts     Kyutai Pocket TTS in-process (model code from kyutai-labs/pocket-tts, MIT)
 godot/           UI: KITT's voice box; language toggle top right
+docs/            the architecture in detail
 generate_voice/  makes a voice of one's own from a recording (separate crate, not part of the app)
-scripts/         make-test-audio.sh (macOS `say`), make-hal-panel.py
+scripts/         test recordings, UI graphics, benchmark of local models
 ```
+
+## Build and run
 
 To build the library without Godot, run `cargo build --release -p pal --no-default-features` from `rust/`.
 A host can use `app::Agent` to start, send typed lines, poll events and stop.
-`Profile::voice` opens local audio devices, `Profile::text` needs none. See [the architecture proposal](ARCHITECTURE.md)
-for the planned shared task interface.
+`Profile::voice` opens local audio devices, `Profile::text` needs none. See [Configuration](docs/configuration.md).
 
 ```sh
 ./build.sh setup         # models and a test recording

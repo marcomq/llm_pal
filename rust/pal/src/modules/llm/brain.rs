@@ -43,7 +43,7 @@ impl Module for Brain {
             if self.model.is_none() || !unanswered(&last) || cx.cancelled() {
                 return cx.send(Out::Token(last));
             }
-            eprintln!("llm_pal: {}; the local model answers", last.text);
+            eprintln!("llm_pal: {turn}: {}; the local model answers", last.text);
         }
         match &self.model {
             Some(model) => model.reply(&turn, messages, cx),

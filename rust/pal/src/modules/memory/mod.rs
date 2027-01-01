@@ -1,4 +1,4 @@
-//! What was said. It adds the last turns to each request for a reply on its way to the persona.
+//! What was said. It adds the last turns to each request for a reply on its way to the character.
 //!
 //! ```text
 //! Request ──► Request + history
@@ -32,7 +32,7 @@ pub enum In {
     },
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Out {
     /// The request with the turns before it, oldest first.
     Request { request: Request, history: Turns },

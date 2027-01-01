@@ -1,4 +1,4 @@
-//! Who Pal is. It answers a request with a fixed reply, or adds the character and passes it on to the model.
+//! Who Pal is. It answers a request with a fixed reply, or with the prompt: the character, the history and the line.
 //!
 //! ```text
 //! replies.rs       jokes, quips and the pool; else the prompt: system prompt, sample turns, history, line
@@ -30,11 +30,11 @@ pub enum In {
     Greet { turn: String },
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Out {
     /// A fixed reply, in the format of the model's.
     Token(Token),
-    /// The rest is for the model.
+    /// What the model should read.
     Prefill {
         messages: Vec<Message>,
     },

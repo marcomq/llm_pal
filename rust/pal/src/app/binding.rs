@@ -7,7 +7,7 @@ use mq_bridge::{CanonicalMessage, Handled};
 
 use crate::Result;
 use crate::modules::{Context, Module};
-use crate::transport::messages::{TICK, meta};
+use crate::transport::messages::is_tick;
 use crate::transport::{Wire, failed, trace_received};
 
 /// The handler of the module's topic. `send` is its row in the wiring: which part gets which output.
@@ -19,7 +19,7 @@ pub(crate) fn handler<M: Module<In: Wire>>(
     move |msg: CanonicalMessage, ctx: &HandlerContext| {
         let cancelled = || ctx.is_cancelled();
         let cx = Context::new(Instant::now(), &send).with_cancelled(&cancelled);
-        if meta(&msg, TICK.0) == TICK.1 {
+        if is_tick(&msg) {
             module.tick(&cx).map_err(failed)?;
             return Ok(Handled::Ack);
         }
@@ -39,9 +39,9 @@ mod tests {
     use super::super::wiring::{failure_ends_audio, from_audio_out};
     use super::*;
     use crate::audio_device::Playback;
+    use crate::conversation::input::{Report, Spoken};
     use crate::modules::audio_out::{In, Play, Speaker};
-    use crate::transport::messages::KIND;
-    use crate::transport::{Report, Spoken};
+    use crate::transport::messages::TICK;
 
     /// The path of a sentence through the deployed handler; the test is the device and the ticker.
     #[test]
@@ -63,12 +63,12 @@ mod tests {
         send(play.to_message());
         assert!(reports.lock().unwrap().is_empty(), "queued is not heard");
         device(&mut [0.0; 960]);
-        send(CanonicalMessage::from("").with_metadata_kv(TICK.0, TICK.1));
+        send(CanonicalMessage::from(TICK));
         let turn = |t: &str| t == "turn-1";
         assert!(matches!(&std::mem::take(&mut *reports.lock().unwrap())[..],
             [Spoken::Audible { turn: a, sentence: 7, at: Some(_) }, Spoken::Ended { turn: b, sentence: 7 }] if turn(a) && turn(b)));
 
-        send(play.to_message().with_metadata_kv(KIND, "plya"));
+        send(CanonicalMessage::from(r#"{"Plya":{}}"#));
         assert!(matches!(&reports.lock().unwrap()[..], [Spoken::AudioLost { .. }]));
     }
 }

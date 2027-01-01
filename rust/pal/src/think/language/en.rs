@@ -25,6 +25,7 @@ Never repeat it and never write square brackets yourself.",
     silence_prompt: "Last said in the room: {talk} \
 Make a short, witty comment on exactly what was said.",
     continues: &["and", "but", "or", "because", "if"],
+    listening: &["aha", "ah", "oh", "uh huh", "yeah", "yes", "yep", "okay", "ok", "right", "sure", "i see", "got it"],
     suggestions: &[
         "shouldn't we",
         "couldn't we",

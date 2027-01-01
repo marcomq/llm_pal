@@ -1,7 +1,7 @@
 //! A reply server behind mq-bridge.
 
 use mq_bridge::models::Endpoint;
-use mq_bridge::{CanonicalMessage, StreamCaller};
+use mq_bridge::{CanonicalMessage, StreamCaller, StreamToken};
 use tokio::runtime::Handle;
 use tokio::time::timeout;
 
@@ -48,7 +48,7 @@ impl Server {
                 Ok(Some(token)) => token.into_message(),
             };
             trace_received("pal_llm_server", &token);
-            let token = Token::from_message(&token)?;
+            let token = Token::from(StreamToken::from_message(token));
             if token.end.is_some() {
                 return Ok(token);
             }

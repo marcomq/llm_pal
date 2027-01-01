@@ -117,8 +117,8 @@ mod ollama {
             let (mut text, mut first_word) = (String::new(), None);
             let mut reply = self.runtime.block_on(self.call.start(turn, request)).unwrap();
             let last = loop {
-                let message = self.runtime.block_on(reply.next()).expect("a last token").into_message();
-                let token = Token::from_message(&message).unwrap();
+                let message = self.runtime.block_on(reply.next()).expect("a last token");
+                let token = Token::from(message);
                 if token.end.is_some() {
                     break token;
                 }
@@ -334,15 +334,17 @@ mod reply {
     use mq_bridge::{CanonicalMessage, Handled};
 
     use pal::app::wiring::{self, Parts, Running};
+    use pal::conversation::input::{Input, Spoken};
     use pal::modules::audio_in::Nothing;
     use pal::modules::audio_out::Capture;
     use pal::modules::llm::{Brain, Model};
     use pal::modules::memory::History;
     use pal::modules::persona::{DEFAULT_NAME, Persona};
+    use pal::modules::pipeline::Standard;
     use pal::modules::stt::Scripted;
     use pal::modules::tts::{self, Speech, Voice};
     use pal::think::language::Language;
-    use pal::transport::{Input, Spoken, Transport};
+    use pal::transport::{Transport, Wire};
 
     use super::*;
 
@@ -357,6 +359,7 @@ mod reply {
         let parts = Parts {
             normalize_spaces: None,
             party: None,
+            pipeline: Box::new(Standard),
             memory: Box::new(History::default()),
             persona,
             audio_in: Box::new(Nothing::default()),
@@ -366,6 +369,7 @@ mod reply {
             tts: Box::new(Speech::new(voice.clone(), LANG)),
             voice: voice.clone(),
             audio_out: Box::new(Capture::default()),
+            observers: Vec::new(),
         };
         let (transport_tx, transport) = channel();
         let (tx, rx) = channel();

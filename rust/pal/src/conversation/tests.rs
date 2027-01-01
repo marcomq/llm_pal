@@ -1,5 +1,5 @@
 //! The phases over the topics: inputs go to `handle` as they would from `[pal.inbox]`, the tests read what reaches
-//! `[pal.memory]` and `[pal.speech]`. `say` answers `[pal.stt]` with its text.
+//! `[pal.pipeline]` and `[pal.speech]`. `say` answers `[pal.stt]` with its text.
 //! No models, no sound.
 
 use std::cell::RefCell;
@@ -18,8 +18,8 @@ use super::transcript::{MAX_WAITING, TRANSCRIPT_WAIT};
 use super::unfinished::UNFINISHED_WAIT;
 use super::*;
 use crate::modules::audio_in::event::Features;
-use crate::modules::{audio_in, audio_out, memory, party, persona, stt, tts};
-use crate::transport::{AUDIO_IN, AUDIO_OUT, MEMORY, PARTY, PERSONA, Request, SPEECH, STT, Wire};
+use crate::modules::{audio_in, audio_out, party, pipeline, stt, tts};
+use crate::transport::{AUDIO_IN, AUDIO_OUT, Fact, Observers, PARTY, PIPELINE, ReplyEnd, Request, SPEECH, STT, Wire};
 
 /// The topics are process-wide, so the tests take turns, `perf.rs` too: each turn starts on empty topics.
 pub(crate) fn take_turn() -> (MutexGuard<'static, ()>, &'static Runtime) {
@@ -47,13 +47,13 @@ impl Sent {
 /// What surrounds the conversation: its topics and the time.
 pub(super) struct Topics {
     rt: &'static Runtime,
-    pub(super) memory: Sent,
-    pub(super) persona: Sent,
+    pub(super) pipeline: Sent,
     pub(super) party: Sent,
     pub(super) speech: Sent,
     pub(super) audio_in: Sent,
     pub(super) audio_out: Sent,
     pub(super) stt: Sent,
+    facts: Sent,
     /// What the conversation cancelled.
     pub(super) cancelled: CancelHandle,
     now: Arc<Mutex<Instant>>,
@@ -68,6 +68,11 @@ impl Topics {
     pub(super) fn wait(&self, time: Duration) {
         *self.now.lock().unwrap() += time;
     }
+
+    /// What an observer has learned since the last call.
+    pub(super) fn facts(&self) -> Vec<Fact> {
+        std::iter::from_fn(|| self.facts.next()).map(|msg| Fact::from_message(&msg).unwrap()).collect()
+    }
 }
 
 pub(super) fn topics() -> Topics {
@@ -76,13 +81,13 @@ pub(super) fn topics() -> Topics {
     let cancelled = ThreadedHandler::new(|_: CanonicalMessage, _: &HandlerContext| Ok(Handled::Ack)).cancel_handle();
     Topics {
         rt,
-        memory: sent(MEMORY),
-        persona: sent(PERSONA),
+        pipeline: sent(PIPELINE),
         party: sent(PARTY),
         speech: sent(SPEECH),
         audio_in: sent(AUDIO_IN),
         audio_out: sent(AUDIO_OUT),
         stt: sent(STT),
+        facts: sent("pal.events.test"),
         cancelled,
         now: Arc::new(Mutex::new(Instant::now())),
         _turn: turn,
@@ -97,7 +102,10 @@ pub(super) fn pal(t: &Topics, barge_in: bool) -> (Conversation, Receiver<AgentEv
 pub(super) fn pal_in(t: &Topics, barge_in: bool, party: bool) -> (Conversation, Receiver<AgentEvent>) {
     let cfg = Config { language: Language::German, barge_in, demo: false };
     let (tx, events) = channel();
-    let transport = t.rt.block_on(Transport::connect(t.rt.handle().clone(), vec![t.cancelled.clone()], party)).unwrap();
+    let transport = t
+        .rt
+        .block_on(Transport::connect(t.rt.handle().clone(), vec![t.cancelled.clone()], party, Observers::new(["test"])))
+        .unwrap();
     let mut c = Conversation::new(cfg, Arc::default(), tx, transport, t.now());
     let now = t.now.clone();
     c.clock = Arc::new(move || *now.lock().unwrap());
@@ -150,7 +158,7 @@ fn nothing(sent: &Sent) {
 /// The next request for a reply; what is to be remembered or cut is left out.
 fn request(sent: &Sent) -> Request {
     loop {
-        if let memory::In::Request(request) = memory::In::from_message(&next(sent)).unwrap() {
+        if let pipeline::In::Request(request) = pipeline::In::from_message(&next(sent)).unwrap() {
             return request;
         }
     }
@@ -178,7 +186,7 @@ fn a_segment_is_answered_and_its_reply_followed_until_done() {
     let t = topics();
     let (mut c, events) = pal(&t, false);
     say(&t, &mut c, QUESTION, Event::Segment, true);
-    assert_eq!(reply_of(&t.memory), "turn-1");
+    assert_eq!(reply_of(&t.pipeline), "turn-1");
     assert!(matches!(c.phase, Phase::Replying(_)));
     assert_eq!(c.shared.state.load(Ordering::Relaxed), State::Thinking as u8);
 
@@ -187,7 +195,7 @@ fn a_segment_is_answered_and_its_reply_followed_until_done() {
     report(&mut c, Spoken::Audible { turn: "turn-1".into(), sentence: 1, at: Some(t.now()) });
     report(&mut c, Spoken::Done { turn: "turn-1".into() });
     assert!(matches!(c.phase, Phase::Listening));
-    assert!(matches!(request(&t.memory), Request::Prefill));
+    assert!(matches!(request(&t.pipeline), Request::Prefill));
     report(&mut c, Spoken::Ended { turn: "turn-1".into(), sentence: 1 });
     assert_eq!(c.shared.state.load(Ordering::Relaxed), State::Listening as u8);
 
@@ -205,8 +213,8 @@ fn a_segment_is_answered_and_its_reply_followed_until_done() {
 fn a_typed_line_is_answered_without_speech_recognition() {
     let t = topics();
     let (mut c, events) = pal(&t, false);
-    c.handle(Input::from_message(&Input::typed(QUESTION)).unwrap()).unwrap();
-    let Request::Reply { turn, said, line } = request(&t.memory) else { panic!("a reply") };
+    c.handle(Input::Typed(QUESTION.into())).unwrap();
+    let Request::Reply { turn, said, line } = request(&t.pipeline) else { panic!("a reply") };
     assert_eq!((turn.as_str(), &said[..], line.as_str()), ("turn-1", &[QUESTION.to_string()][..], QUESTION));
     assert!(matches!(c.phase, Phase::Replying(_)));
     assert!(matches!(events.try_recv(), Ok(AgentEvent::Heard(line)) if line == QUESTION));
@@ -217,13 +225,13 @@ fn a_typed_line_stops_the_running_reply_and_is_answered() {
     let t = topics();
     let (mut c, _events) = pal(&t, false);
     say(&t, &mut c, QUESTION, Event::Segment, true);
-    assert_eq!(reply_of(&t.memory), "turn-1");
+    assert_eq!(reply_of(&t.pipeline), "turn-1");
     report(&mut c, Spoken::Said { turn: "turn-1".into(), sentence: 1, text: "Feuer und Eis.".into(), at: t.now() });
     c.handle(Input::Typed("Und in Italien?".into())).unwrap();
     assert_eq!(to_speaker(&t.speech), tts::In::Stop { turn: "turn-1".into() });
     assert_eq!(to_audio_out(&t.audio_out), audio_out::In::Stop { turn: 1 });
-    assert!(matches!(request(&t.memory), Request::Prefill));
-    assert_eq!(reply_of(&t.memory), "turn-2");
+    assert!(matches!(request(&t.pipeline), Request::Prefill));
+    assert_eq!(reply_of(&t.pipeline), "turn-2");
 }
 
 #[test]
@@ -232,10 +240,10 @@ fn a_reply_to_a_pause_is_held_until_the_segment_ends() {
     let (mut c, _events) = pal(&t, false);
     say(&t, &mut c, QUESTION, Event::Pause, false);
     assert_eq!(to_speaker(&t.speech), tts::In::Hold { turn: "turn-1".into() });
-    assert_eq!(reply_of(&t.memory), "turn-1");
+    assert_eq!(reply_of(&t.pipeline), "turn-1");
     say(&t, &mut c, QUESTION, Event::Segment, true);
     assert_eq!(to_speaker(&t.speech), tts::In::Release { turn: "turn-1".into() });
-    nothing(&t.memory);
+    nothing(&t.pipeline);
 }
 
 #[test]
@@ -248,8 +256,8 @@ fn a_held_reply_is_dropped_when_the_user_goes_on() {
     assert_eq!(to_speaker(&t.speech), tts::In::Discard { turn: "turn-1".into() });
     assert!(matches!(c.phase, Phase::Listening));
 
-    assert_eq!(reply_of(&t.memory), "turn-1");
-    let Request::ReadAhead { turn, text, .. } = request(&t.memory) else { panic!("a read-ahead") };
+    assert_eq!(reply_of(&t.pipeline), "turn-1");
+    let Request::ReadAhead { turn, text, .. } = request(&t.pipeline) else { panic!("a read-ahead") };
     assert_eq!((turn.as_str(), text.as_str()), ("turn-1", QUESTION));
 }
 
@@ -262,13 +270,13 @@ fn an_unfinished_sentence_waits_and_its_audio_goes_before_the_next() {
     c.handle(Input::Event(Event::SpeechStart { at_ms: 0 })).unwrap();
     assert!(matches!(c.phase, Phase::Listening));
     assert_eq!(c.carry.as_ref().map(Vec::len), Some(1600));
-    nothing(&t.memory);
+    nothing(&t.pipeline);
 
     say(&t, &mut c, "Ich wollte fragen, ob Vulkane in Island wachsen und", Event::Segment, false);
     assert!(matches!(c.phase, Phase::Unfinished { .. }));
     t.wait(UNFINISHED_WAIT);
     c.handle(Input::Tick).unwrap();
-    assert_eq!(reply_of(&t.memory), "turn-1");
+    assert_eq!(reply_of(&t.pipeline), "turn-1");
     assert!(c.carry.is_none());
 }
 
@@ -289,20 +297,20 @@ fn words_after_a_barge_in_stop_the_last_reply() {
     let t = topics();
     let (mut c, events) = pal(&t, true);
     say(&t, &mut c, QUESTION, Event::Segment, true);
-    assert_eq!(reply_of(&t.memory), "turn-1");
+    assert_eq!(reply_of(&t.pipeline), "turn-1");
     for (sentence, text) in [(1, "Feuer und Eis."), (2, "Und viel Wind.")] {
         report(&mut c, Spoken::Said { turn: "turn-1".into(), sentence, text: text.into(), at: t.now() });
     }
     report(&mut c, Spoken::Audible { turn: "turn-1".into(), sentence: 1, at: Some(t.now()) });
     report(&mut c, Spoken::Done { turn: "turn-1".into() });
-    request(&t.memory);
+    request(&t.pipeline);
 
     c.handle(Input::Event(Event::BargeIn { at_ms: 0 })).unwrap();
     assert_eq!(to_audio_out(&t.audio_out), audio_out::In::Pause);
     say(&t, &mut c, "Moment, warte mal.", Event::Segment, true);
     assert_eq!(to_speaker(&t.speech), tts::In::Stop { turn: "turn-1".into() });
     assert_eq!(to_audio_out(&t.audio_out), audio_out::In::Stop { turn: 1 });
-    assert_eq!(reply_of(&t.memory), "turn-2");
+    assert_eq!(reply_of(&t.pipeline), "turn-2");
     assert!(events.try_iter().any(|e| matches!(e, AgentEvent::Interrupted)));
 }
 
@@ -311,7 +319,7 @@ fn a_barge_in_while_the_reply_is_generated_keeps_it_until_words_are_heard() {
     let t = topics();
     let (mut c, events) = pal(&t, true);
     say(&t, &mut c, QUESTION, Event::Segment, true);
-    assert_eq!(reply_of(&t.memory), "turn-1");
+    assert_eq!(reply_of(&t.pipeline), "turn-1");
     report(&mut c, Spoken::Said { turn: "turn-1".into(), sentence: 1, text: "Feuer und Eis.".into(), at: t.now() });
     report(&mut c, Spoken::Audible { turn: "turn-1".into(), sentence: 1, at: Some(t.now()) });
 
@@ -320,7 +328,7 @@ fn a_barge_in_while_the_reply_is_generated_keeps_it_until_words_are_heard() {
     say(&t, &mut c, "", Event::Segment, true);
     assert_eq!(to_audio_out(&t.audio_out), audio_out::In::Resume, "a cough: the reply goes on");
     assert!(matches!(&c.phase, Phase::Replying(r) if r.id == "turn-1"));
-    nothing(&t.memory);
+    nothing(&t.pipeline);
 
     report(&mut c, Spoken::Said { turn: "turn-1".into(), sentence: 2, text: "Und viel Wind.".into(), at: t.now() });
     c.handle(Input::Event(Event::BargeIn { at_ms: 0 })).unwrap();
@@ -328,8 +336,8 @@ fn a_barge_in_while_the_reply_is_generated_keeps_it_until_words_are_heard() {
     say(&t, &mut c, "Moment, warte mal.", Event::Segment, true);
     assert_eq!(to_speaker(&t.speech), tts::In::Stop { turn: "turn-1".into() });
     assert_eq!(to_audio_out(&t.audio_out), audio_out::In::Stop { turn: 1 });
-    assert!(matches!(request(&t.memory), Request::Prefill));
-    assert_eq!(reply_of(&t.memory), "turn-2");
+    assert!(matches!(request(&t.pipeline), Request::Prefill));
+    assert_eq!(reply_of(&t.pipeline), "turn-2");
     assert!(events.try_iter().any(|e| matches!(e, AgentEvent::Interrupted)));
 }
 
@@ -341,7 +349,7 @@ fn after_a_forced_split_an_unfinished_sentence_takes_the_rest() {
     say(&t, &mut c, "Ich wollte fragen, ob", forced, false);
     assert!(matches!(c.phase, Phase::Unfinished { .. }));
     say(&t, &mut c, "Ich wollte fragen, ob Vulkane wachsen.", Event::Segment, true);
-    assert_eq!(reply_of(&t.memory), "turn-1");
+    assert_eq!(reply_of(&t.pipeline), "turn-1");
     assert!(matches!(&c.phase, Phase::Replying(r) if r.p.pcm.len() == 2 * 1600), "both parts in one");
 }
 
@@ -362,7 +370,7 @@ fn going_on_before_the_reply_is_heard_answers_both_at_once() {
     let t = topics();
     let (mut c, _events) = pal(&t, false);
     say(&t, &mut c, QUESTION, Event::Segment, true);
-    assert_eq!(reply_of(&t.memory), "turn-1");
+    assert_eq!(reply_of(&t.pipeline), "turn-1");
     c.handle(Input::Event(Event::SpeechStart { at_ms: 0 })).unwrap();
     assert_eq!(to_audio_out(&t.audio_out), audio_out::In::Pause);
 
@@ -375,7 +383,7 @@ fn going_on_before_the_reply_is_heard_answers_both_at_once() {
     say(&t, &mut c, "Und was ist mit Hekla?", Event::Segment, true);
     assert_eq!(to_speaker(&t.speech), tts::In::Stop { turn: "turn-1".into() });
     assert_eq!(to_audio_out(&t.audio_out), audio_out::In::Stop { turn: 1 });
-    assert_eq!(reply_of(&t.memory), "turn-2");
+    assert_eq!(reply_of(&t.pipeline), "turn-2");
     assert!(matches!(&c.phase, Phase::Replying(r) if r.p.pcm.len() == 2 * 1600), "both speeches in one");
     assert!(c.carry.is_none());
 }
@@ -385,16 +393,16 @@ fn speech_over_the_voice_does_not_spoil_a_pending_question() {
     let t = topics();
     let (mut c, events) = pal(&t, false);
     say(&t, &mut c, QUESTION, Event::Segment, true);
-    assert_eq!(reply_of(&t.memory), "turn-1");
+    assert_eq!(reply_of(&t.pipeline), "turn-1");
     say(&t, &mut c, "Und was ist mit Hekla?", Event::Segment, true);
     let echo = |seg: Segment| Event::Segment(Segment { during_output: true, ..seg });
     say(&t, &mut c, "Feuer und Eis.", echo, true);
     assert!(events.try_iter().any(|e| matches!(e, AgentEvent::Ignored)));
 
     report(&mut c, Spoken::Done { turn: "turn-1".into() });
-    assert!(matches!(request(&t.memory), Request::Prefill));
+    assert!(matches!(request(&t.pipeline), Request::Prefill));
     transcribed(&t, &mut c, "Und was ist mit Hekla?");
-    assert_eq!(reply_of(&t.memory), "turn-2");
+    assert_eq!(reply_of(&t.pipeline), "turn-2");
 }
 
 #[test]
@@ -403,7 +411,7 @@ fn in_demo_mode_talk_does_not_stop_or_follow_a_running_reply() {
     let (mut c, events) = pal(&t, false);
     c.cfg.demo = true;
     say(&t, &mut c, QUESTION, Event::Segment, true);
-    assert_eq!(reply_of(&t.memory), "turn-1");
+    assert_eq!(reply_of(&t.pipeline), "turn-1");
     c.handle(Input::Event(Event::SpeechStart { at_ms: 0 })).unwrap();
     say(&t, &mut c, "Und was ist mit Hekla?", Event::Pause, false);
     say(&t, &mut c, "Und was ist mit Hekla?", Event::Segment, true);
@@ -412,10 +420,10 @@ fn in_demo_mode_talk_does_not_stop_or_follow_a_running_reply() {
     assert!(matches!(&c.phase, Phase::Replying(r) if r.id == "turn-1"));
 
     report(&mut c, Spoken::Done { turn: "turn-1".into() });
-    assert!(matches!(request(&t.memory), Request::Prefill));
-    nothing(&t.memory);
+    assert!(matches!(request(&t.pipeline), Request::Prefill));
+    nothing(&t.pipeline);
     say(&t, &mut c, "Und was ist mit Hekla?", Event::Segment, true);
-    assert_eq!(reply_of(&t.memory), "turn-2", "the next question after it is answered");
+    assert_eq!(reply_of(&t.pipeline), "turn-2", "the next question after it is answered");
 }
 
 #[test]
@@ -432,12 +440,12 @@ fn in_demo_mode_late_or_endless_talk_is_dropped() {
     c.sent_at = t.now();
     say(&t, &mut c, QUESTION, |seg| Event::Segment(Segment { forced_split: true, ..seg }), false);
     assert_eq!(events.try_iter().filter(|e| matches!(e, AgentEvent::Ignored)).count(), 2);
-    nothing(&t.memory);
+    nothing(&t.pipeline);
 
     c.cfg.demo = false;
     c.sent_at = late;
     say(&t, &mut c, QUESTION, Event::Segment, true);
-    assert_eq!(reply_of(&t.memory), "turn-1", "other modes answer it");
+    assert_eq!(reply_of(&t.pipeline), "turn-1", "other modes answer it");
 }
 
 #[test]
@@ -445,15 +453,15 @@ fn the_next_request_to_the_model_cancels_a_read_ahead() {
     let t = topics();
     let (mut c, _events) = pal(&t, false);
     say(&t, &mut c, QUESTION, Event::Pause, false);
-    assert_eq!(reply_of(&t.memory), "turn-1");
+    assert_eq!(reply_of(&t.pipeline), "turn-1");
     c.handle(Input::Event(Event::Resume)).unwrap();
-    assert_eq!(next(&t.memory).get_correlation_id(), Some("read-1"));
+    assert_eq!(next(&t.pipeline).get_correlation_id(), Some("read-1"));
     assert!(!t.cancelled.is_cancelled("read-1"));
     say(&t, &mut c, QUESTION, Event::Pause, false);
-    assert_eq!(reply_of(&t.memory), "turn-2");
+    assert_eq!(reply_of(&t.pipeline), "turn-2");
     assert!(t.cancelled.is_cancelled("read-1"));
     c.handle(Input::Event(Event::Resume)).unwrap();
-    assert_eq!(next(&t.memory).get_correlation_id(), Some("read-2"));
+    assert_eq!(next(&t.pipeline).get_correlation_id(), Some("read-2"));
     assert!(!t.cancelled.is_cancelled("read-2"));
 }
 
@@ -473,7 +481,7 @@ fn while_prefilling_speech_is_dropped_and_a_failure_ends_it() {
     c.phase = Phase::Prefilling { since: t.now(), live_by: None };
     say(&t, &mut c, QUESTION, Event::Segment, true);
     assert!(matches!(c.phase, Phase::Prefilling { .. }));
-    nothing(&t.memory);
+    nothing(&t.pipeline);
     let failed = Spoken::Failed { turn: String::new(), error: "no model".into() };
     assert!(matches!(c.handle(Input::Spoken(failed)), Err(Error::Llm(_))));
 }
@@ -485,15 +493,15 @@ fn pal_greets_once_it_listens_without_keeping_it_in_the_history() {
     c.phase = Phase::Prefilling { since: t.now(), live_by: Some(t.now()) };
     c.handle(Input::Tick).unwrap();
     assert!(matches!(c.phase, Phase::Listening));
-    let greet = persona::In::from_message(&next(&t.persona)).unwrap();
-    assert_eq!(greet, persona::In::Greet { turn: "turn-0".into() });
+    let greet = pipeline::In::from_message(&next(&t.pipeline)).unwrap();
+    assert_eq!(greet, pipeline::In::Greet { turn: "turn-0".into() });
     assert!(matches!(events.try_recv(), Ok(AgentEvent::Ready { .. })));
     assert!(events.try_recv().is_err(), "not said before the speech route took it");
     report(&mut c, Spoken::Said { turn: "turn-0".into(), sentence: 1, text: "Hallo.".into(), at: t.now() });
     assert!(matches!(events.try_recv(), Ok(AgentEvent::Said(s)) if s == "Hallo."));
     report(&mut c, Spoken::Ended { turn: "turn-0".into(), sentence: 1 });
     assert!(!c.greeting);
-    nothing(&t.memory);
+    nothing(&t.pipeline);
 }
 
 #[test]
@@ -504,8 +512,9 @@ fn a_typed_line_stops_a_greeting_that_is_not_audible_yet() {
     c.handle(Input::Typed(QUESTION.into())).unwrap();
     assert_eq!(to_speaker(&t.speech), tts::In::Stop { turn: "turn-0".into() });
     assert_eq!(to_audio_out(&t.audio_out), audio_out::In::Stop { turn: 0 });
-    assert_eq!(reply_of(&t.memory), "turn-1");
+    assert_eq!(reply_of(&t.pipeline), "turn-1");
     assert!(!c.greeting);
+    assert!(matches!(events.try_recv(), Ok(AgentEvent::Heard(_))), "nothing was said that could be interrupted");
     report(&mut c, Spoken::Said { turn: "turn-0".into(), sentence: 1, text: "Hallo Michael.".into(), at: t.now() });
     assert!(!events.try_iter().any(|e| matches!(e, AgentEvent::Said(_))), "a late report of the stopped greeting");
 }
@@ -665,12 +674,12 @@ fn pal_listens_once_the_microphone_delivers_sound() {
 fn speaking_pal(t: &Topics, done: bool) -> (Conversation, Receiver<AgentEvent>) {
     let (mut c, events) = pal(t, true);
     say(t, &mut c, QUESTION, Event::Segment, true);
-    request(&t.memory);
+    request(&t.pipeline);
     said(&mut c, t.now());
     report(&mut c, Spoken::Audible { turn: "turn-1".into(), sentence: 1, at: Some(t.now()) });
     if done {
         report(&mut c, Spoken::Done { turn: "turn-1".into() });
-        request(&t.memory);
+        request(&t.pipeline);
     }
     (c, events)
 }
@@ -724,12 +733,12 @@ fn what_comes_during_a_transcription_is_handled_after_it_in_order() {
         c.handle(Input::Typed(line.into())).unwrap();
     }
     c.handle(Input::Transcribed { id: id + 1, text: Ok("an answer nobody waits for".into()) }).unwrap();
-    nothing(&t.memory);
+    nothing(&t.pipeline);
 
     c.handle(Input::Transcribed { id, text: Ok(QUESTION.into()) }).unwrap();
-    let asked: Vec<String> = std::iter::from_fn(|| t.memory.next())
-        .filter_map(|msg| match memory::In::from_message(&msg).unwrap() {
-            memory::In::Request(Request::Reply { line, .. }) => Some(line),
+    let asked: Vec<String> = std::iter::from_fn(|| t.pipeline.next())
+        .filter_map(|msg| match pipeline::In::from_message(&msg).unwrap() {
+            pipeline::In::Request(Request::Reply { line, .. }) => Some(line),
             _ => None,
         })
         .collect();
@@ -746,7 +755,7 @@ fn a_transcription_that_failed_leaves_pal_listening() {
     c.handle(Input::Transcribed { id, text: Err("no model".into()) }).unwrap();
     assert!(matches!(c.phase, Phase::Listening));
     say(&t, &mut c, QUESTION, Event::Segment, true);
-    assert_eq!(reply_of(&t.memory), "turn-1");
+    assert_eq!(reply_of(&t.pipeline), "turn-1");
 }
 
 #[test]
@@ -798,12 +807,12 @@ fn a_late_or_repeated_transcript_is_ignored() {
     c.handle(Input::Transcribed { id: first, text: Ok(String::new()) }).unwrap();
     let second = asked(&t).expect("the second one's request");
     c.handle(Input::Transcribed { id: first, text: Ok("noch einmal".into()) }).unwrap();
-    nothing(&t.memory);
+    nothing(&t.pipeline);
     for _ in 0..2 {
         c.handle(Input::Transcribed { id: second, text: Ok(QUESTION.into()) }).unwrap();
     }
-    assert_eq!(reply_of(&t.memory), "turn-1");
-    nothing(&t.memory);
+    assert_eq!(reply_of(&t.pipeline), "turn-1");
+    nothing(&t.pipeline);
 }
 
 #[test]
@@ -834,10 +843,10 @@ fn a_sentence_reported_during_the_transcription_that_ends_its_turn_is_not_shown(
 }
 
 /// What the memory is told about turns, without the requests.
-fn told(t: &Topics) -> Vec<memory::In> {
-    std::iter::from_fn(|| t.memory.next())
-        .map(|msg| memory::In::from_message(&msg).unwrap())
-        .filter(|input| !matches!(input, memory::In::Request(_)))
+fn told(t: &Topics) -> Vec<pipeline::In> {
+    std::iter::from_fn(|| t.pipeline.next())
+        .map(|msg| pipeline::In::from_message(&msg).unwrap())
+        .filter(|input| !matches!(input, pipeline::In::Request(_)))
         .collect()
 }
 
@@ -852,11 +861,11 @@ fn the_memory_gets_each_finished_turn_and_what_was_heard_of_an_interrupted_one()
     report(&mut c, Spoken::Audible { turn: "turn-1".into(), sentence: 1, at: Some(t.now()) });
     assert!(told(&t).is_empty());
     report(&mut c, Spoken::Done { turn: "turn-1".into() });
-    let [memory::In::Remember { turn, line, reply }] = &told(&t)[..] else { panic!("one turn") };
+    let [pipeline::In::Remember { turn, line, reply }] = &told(&t)[..] else { panic!("one turn") };
     assert!(line.starts_with(QUESTION));
     assert_eq!((turn.as_str(), reply.as_str()), ("turn-1", "Feuer und Eis. Und viel Wind."));
     c.handle(Input::Typed("Und in Italien?".into())).unwrap();
-    assert_eq!(told(&t), [memory::In::Cut { turn: "turn-1".into(), heard: "Feuer und Eis.".into() }]);
+    assert_eq!(told(&t), [pipeline::In::Cut { turn: "turn-1".into(), heard: "Feuer und Eis.".into() }]);
 }
 
 #[test]
@@ -870,8 +879,8 @@ fn a_typed_line_over_a_running_reply_leaves_only_what_was_heard_in_the_memory() 
     report(&mut c, Spoken::Audible { turn: "turn-1".into(), sentence: 1, at: Some(t.now()) });
     c.handle(Input::Typed("Und in Italien?".into())).unwrap();
     let (turn, line, reply) = ("turn-1".into(), QUESTION.into(), "Feuer und Eis. Und viel Wind.".into());
-    let cut = memory::In::Cut { turn: "turn-1".into(), heard: "Feuer und Eis.".into() };
-    assert_eq!(told(&t), [memory::In::Remember { turn, line, reply }, cut]);
+    let cut = pipeline::In::Cut { turn: "turn-1".into(), heard: "Feuer und Eis.".into() };
+    assert_eq!(told(&t), [pipeline::In::Remember { turn, line, reply }, cut]);
     assert!(events.try_iter().any(|e| matches!(e, AgentEvent::Interrupted)));
 }
 
@@ -888,7 +897,7 @@ fn talk_that_is_not_for_pal_is_shown_but_not_answered() {
     let id = asked(&t).expect("a request");
     c.handle(Input::Overheard { id, text: "Das Essen ist gut.".into() }).unwrap();
     assert!(matches!(c.phase, Phase::Listening));
-    nothing(&t.memory);
+    nothing(&t.pipeline);
     assert!(matches!(events.try_recv(), Ok(AgentEvent::Heard(line)) if line.starts_with("Das Essen")));
     let overheard = party::In::Overheard { text: "Das Essen ist gut.".into() };
     assert_eq!(told_party(&t), [party::In::SpeechStarted { ms_ago: 0 }, overheard]);
@@ -901,10 +910,10 @@ fn a_quiet_room_gets_a_remark_unless_someone_has_begun_to_speak() {
     let quiet = || Input::Quiet { talk: vec!["Prost!".into(), "Das Essen ist gut.".into()], prompt: "Sag was.".into() };
     c.handle(Input::Event(Event::Hearing(true))).unwrap();
     c.handle(quiet()).unwrap();
-    nothing(&t.memory);
+    nothing(&t.pipeline);
     c.handle(Input::Event(Event::Hearing(false))).unwrap();
     c.handle(quiet()).unwrap();
-    let Request::Reply { said, line, .. } = request(&t.memory) else { panic!("a reply") };
+    let Request::Reply { said, line, .. } = request(&t.pipeline) else { panic!("a reply") };
     assert_eq!((said.len(), line.as_str()), (2, "Sag was."));
     let hearing = |active| party::In::Hearing { active };
     assert_eq!(told_party(&t), [hearing(true), hearing(false), party::In::Answered]);
@@ -919,7 +928,7 @@ fn a_silence_reported_while_new_talk_is_transcribed_gets_no_remark() {
     c.handle(Input::Quiet { talk: vec!["Prost!".into()], prompt: "Sag was.".into() }).unwrap();
     c.handle(Input::Overheard { id, text: "Das Essen ist gut.".into() }).unwrap();
     assert!(matches!(c.phase, Phase::Listening));
-    nothing(&t.memory);
+    nothing(&t.pipeline);
     assert_eq!(told_party(&t), [party::In::Overheard { text: "Das Essen ist gut.".into() }]);
 }
 
@@ -944,9 +953,174 @@ fn party_mode_learns_when_the_voice_and_a_question_end() {
         &mut c,
         Spoken::Said { turn: "turn-1".into(), sentence: 1, text: "Kennst du den Ätna?".into(), at: t.now() },
     );
+    report(&mut c, Spoken::Audible { turn: "turn-1".into(), sentence: 1, at: Some(t.now()) });
     report(&mut c, Spoken::Done { turn: "turn-1".into() });
     report(&mut c, Spoken::Ended { turn: "turn-1".into(), sentence: 1 });
     let voice = |active| party::In::Voice { active };
     let replied = party::In::Replied { question: true, voice_active: true };
     assert_eq!(told_party(&t), [party::In::Answered, voice(true), replied, voice(false)]);
+}
+
+/// Runs `test` with the conversation trace switched on, and returns its lines from the turn's number on.
+fn traced(test: impl FnOnce()) -> Vec<String> {
+    let (mut read, write) = std::io::pipe().unwrap();
+    let log = tracing_subscriber::fmt()
+        .with_env_filter(format!("{TRACE}=debug"))
+        .with_ansi(false)
+        .with_writer(Mutex::new(write))
+        .finish();
+    tracing::subscriber::with_default(log, test);
+    let mut lines = String::new();
+    std::io::Read::read_to_string(&mut read, &mut lines).unwrap();
+    lines.lines().map(|line| line.split_once("pal::trace: ").unwrap().1.to_string()).collect()
+}
+
+#[test]
+fn the_trace_says_why_a_reply_paused_went_on_and_ended_but_not_what_was_said() {
+    let t = topics();
+    let lines = traced(|| {
+        let (mut c, _events) = pal(&t, true);
+        say(&t, &mut c, QUESTION, Event::Pause, true);
+        say(&t, &mut c, QUESTION, Event::Segment, true);
+        for (sentence, text) in [(1, "Feuer und Eis."), (2, "Und viel Wind.")] {
+            report(&mut c, Spoken::Said { turn: "turn-1".into(), sentence, text: text.into(), at: t.now() });
+        }
+        report(&mut c, Spoken::Audible { turn: "turn-1".into(), sentence: 1, at: Some(t.now()) });
+        report(&mut c, Spoken::Done { turn: "turn-1".into() });
+        for words in ["", "Moment, warte mal."] {
+            c.handle(Input::Event(Event::BargeIn { at_ms: 0 })).unwrap();
+            say(&t, &mut c, words, Event::Segment, true);
+        }
+    });
+    let expected = [
+        "reply to a pause asked for, held turn=1",
+        "held reply released turn=1",
+        "voice paused: the user speaks turn=1",
+        "nothing understood turn=1",
+        "voice goes on: no words turn=1",
+        "voice paused: the user speaks turn=1",
+        "interrupted turn=1 heard=1 of=2",
+        "reply asked for turn=2",
+    ];
+    assert_eq!(lines, expected);
+}
+
+#[test]
+fn a_mhm_over_the_voice_lets_it_go_on_but_after_his_question_it_is_an_answer() {
+    for (sentence, words, answered) in [
+        ("Feuer und Eis.", "Mm-hmm.", false),
+        ("Feuer und Eis.", "Ja.", false),
+        ("Feuer und Eis.", "Ja, aber warum?", true),
+        ("Willst du mehr hören?", "Ja.", true),
+    ] {
+        for done in [false, true] {
+            let t = topics();
+            let (mut c, events) = pal(&t, true);
+            say(&t, &mut c, QUESTION, Event::Segment, true);
+            request(&t.pipeline);
+            let turn = || "turn-1".to_string();
+            report(&mut c, Spoken::Said { turn: turn(), sentence: 1, text: sentence.into(), at: t.now() });
+            report(&mut c, Spoken::Said { turn: turn(), sentence: 2, text: "Noch nicht gehört?".into(), at: t.now() });
+            report(&mut c, Spoken::Audible { turn: turn(), sentence: 1, at: Some(t.now()) });
+            if done {
+                report(&mut c, Spoken::Done { turn: turn() });
+                request(&t.pipeline);
+            }
+            events.try_iter().for_each(drop);
+
+            c.handle(Input::Event(Event::BargeIn { at_ms: 0 })).unwrap();
+            assert_eq!(to_audio_out(&t.audio_out), audio_out::In::Pause);
+            say(&t, &mut c, words, Event::Pause, true);
+            say(&t, &mut c, words, Event::Segment, true);
+            let context = format!("{words} after {sentence}, reply done: {done}");
+            assert_eq!(events.try_iter().any(|e| matches!(e, AgentEvent::Interrupted)), answered, "{context}");
+            if !answered {
+                assert_eq!(to_audio_out(&t.audio_out), audio_out::In::Resume, "{context}");
+                nothing(&t.pipeline);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_mhm_before_the_reply_is_heard_does_not_replace_it() {
+    let t = topics();
+    let (mut c, _events) = pal(&t, true);
+    say(&t, &mut c, QUESTION, Event::Segment, true);
+    request(&t.pipeline);
+    c.handle(Input::Event(Event::SpeechStart { at_ms: 0 })).unwrap();
+    assert_eq!(to_audio_out(&t.audio_out), audio_out::In::Pause);
+    say(&t, &mut c, "Mm-hmm.", Event::Segment, true);
+    assert_eq!(to_audio_out(&t.audio_out), audio_out::In::Resume);
+    assert!(matches!(&c.phase, Phase::Replying(r) if r.id == "turn-1"));
+    nothing(&t.pipeline);
+}
+
+#[test]
+fn a_mhm_while_pal_is_silent_is_answered() {
+    let t = topics();
+    let (mut c, _events) = pal(&t, true);
+    say(&t, &mut c, "Mm-hmm.", Event::Segment, true);
+    assert_eq!(reply_of(&t.pipeline), "turn-1");
+}
+
+fn happened(t: &Topics) -> Vec<Happened> {
+    t.facts().into_iter().map(|fact| fact.what).collect()
+}
+
+#[test]
+fn an_observer_learns_how_each_reply_ended_and_that_the_voice_was_cut_off_after_it() {
+    use Happened::*;
+    let t = topics();
+    let (mut c, _events) = pal(&t, true);
+    let done = |turn: &str| Spoken::Done { turn: turn.into() };
+    let said = |turn: &str, sentence, now| Spoken::Said { turn: turn.into(), sentence, text: "Feuer.".into(), at: now };
+
+    // Generated to its end, and cut off by a typed line while it still plays.
+    c.handle(Input::Event(Event::SpeechStart { at_ms: 0 })).unwrap();
+    say(&t, &mut c, QUESTION, Event::Segment, true);
+    report(&mut c, said("turn-1", 1, t.now()));
+    report(&mut c, Spoken::Audible { turn: "turn-1".into(), sentence: 1, at: Some(t.now()) });
+    report(&mut c, done("turn-1"));
+    let complete = ReplyEnded { turn: 1, how: ReplyEnd::Complete };
+    assert_eq!(happened(&t), [SpeechStarted, TranscriptReady { transcript: 1 }, ReplyStarted { turn: 1 }, complete]);
+    report(&mut c, Spoken::Unvoiced { turn: "turn-1".into(), sentence: 1, error: "no voice".into() });
+    assert_eq!(happened(&t), [VoiceFailed { turn: 1 }], "the reply is complete all the same");
+    c.handle(Input::Typed(QUESTION.into())).unwrap();
+    assert_eq!(happened(&t), [Interrupted { turn: 1 }, ReplyStarted { turn: 2 }], "a typed line is no speech");
+
+    // Interrupted while it is generated, then one that fails.
+    c.handle(Input::Typed(QUESTION.into())).unwrap();
+    let stopped = ReplyEnded { turn: 2, how: ReplyEnd::Stopped };
+    assert_eq!(happened(&t), [stopped, ReplyStarted { turn: 3 }], "no voice yet to interrupt");
+    report(&mut c, Spoken::Failed { turn: "turn-3".into(), error: "gone".into() });
+    assert_eq!(happened(&t), [ReplyEnded { turn: 3, how: ReplyEnd::Failed }]);
+
+    // Held for a pause and never heard, as the user goes on.
+    say(&t, &mut c, QUESTION, Event::Pause, true);
+    c.handle(Input::Event(Event::Resume)).unwrap();
+    let dropped = ReplyEnded { turn: 4, how: ReplyEnd::Dropped };
+    assert_eq!(happened(&t), [TranscriptReady { transcript: 2 }, ReplyStarted { turn: 4 }, dropped]);
+}
+
+#[test]
+fn an_observer_learns_that_a_heard_greeting_was_cut_off_though_it_is_no_reply() {
+    let t = topics();
+    let (mut c, _events) = pal(&t, true);
+    c.greet();
+    report(&mut c, Spoken::Said { turn: "turn-0".into(), sentence: 1, text: "Ich höre.".into(), at: t.now() });
+    report(&mut c, Spoken::Audible { turn: "turn-0".into(), sentence: 1, at: Some(t.now()) });
+    report(&mut c, Spoken::Done { turn: "turn-0".into() });
+    assert!(c.greeting && happened(&t).is_empty(), "it still plays");
+    c.handle(Input::Typed(QUESTION.into())).unwrap();
+    assert_eq!(happened(&t), [Happened::Interrupted { turn: 0 }, Happened::ReplyStarted { turn: 1 }]);
+}
+
+#[test]
+fn a_greeting_without_a_word_is_over_when_it_is_done() {
+    let t = topics();
+    let (mut c, events) = pal(&t, true);
+    c.greet();
+    report(&mut c, Spoken::Done { turn: "turn-0".into() });
+    assert!(!c.greeting && events.try_recv().is_err());
 }

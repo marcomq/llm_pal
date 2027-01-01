@@ -17,7 +17,7 @@ use super::Module;
 /// Any implementation, as the app chose it.
 pub type AudioOut = Box<dyn Module<In = In, Out = Out>>;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum In {
     Play(Play),
     /// Holds the voice where it is, until `Resume` or `Stop`.
@@ -31,10 +31,11 @@ pub enum In {
 }
 
 /// A piece of a sentence, mono at `rate`. The last one has `end` set and may be empty.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Play {
     pub turn: u64,
     pub sentence: u64,
+    #[serde(skip)]
     pub pcm: Vec<f32>,
     pub rate: u32,
     pub end: bool,

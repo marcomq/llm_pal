@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use super::turn::Turn;
 use super::{Conversation, Phase};
 use crate::modules::audio_in::event::{Event, Segment};
+use crate::transport::Happened;
 use crate::{Error, Result};
 
 /// A transcript takes well under 1 s; after this long, speech recognition is stuck.
@@ -79,6 +80,7 @@ impl Conversation {
     pub(super) fn transcript(&mut self, id: u64, text: std::result::Result<String, String>, for_pal: bool) {
         match std::mem::replace(&mut self.phase, Phase::Listening) {
             Phase::Transcribing(speech) if speech.id == id => {
+                self.tell(Happened::TranscriptReady { transcript: id });
                 self.sent_at = speech.sent_at;
                 let phase = self.transcribed(speech.then, text, for_pal);
                 self.enter(phase);
@@ -94,14 +96,18 @@ impl Conversation {
         });
         match then {
             Then::Answer { seg, early, t0 } => {
-                let words = self.words(&seg, early, text, for_pal);
+                let answers = self.asked(self.last_reply.as_deref());
+                let words = self.words(&seg, early, text, for_pal, answers);
                 self.turn_heard(seg, early, t0, words)
             }
             Then::GoOn { t, event } => self.went_on(t, event, &text),
-            Then::Barged { t, seg, early, t0 } => match self.words(&seg, early, text, for_pal) {
-                Some(words) => self.barged_with(t, seg, early, t0, words),
-                None => Phase::Replying(t),
-            },
+            Then::Barged { t, seg, early, t0 } => {
+                let answers = self.asked(Some(&t.spoken));
+                match self.words(&seg, early, text, for_pal, answers) {
+                    Some(words) => self.barged_with(t, seg, early, t0, words),
+                    None => Phase::Replying(t),
+                }
+            }
         }
     }
 }

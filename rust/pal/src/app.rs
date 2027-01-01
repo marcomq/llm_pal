@@ -7,6 +7,8 @@ mod load;
 mod profile;
 mod runner;
 #[cfg(test)]
+mod scenarios;
+#[cfg(test)]
 mod tests;
 pub mod wiring;
 
@@ -17,9 +19,11 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use mq_bridge::blocking_handler::HandlerContext;
-use mq_bridge::{CanonicalMessage, Handled, Publisher, Route};
+use mq_bridge::{CanonicalMessage, Handled, Route};
+use tokio::runtime::Handle;
 
 use crate::audio_device::PlaybackState;
+use crate::conversation::input::{Input, from_pal};
 use crate::conversation::{self, AgentEvent, Conversation, State};
 use crate::downloader;
 use crate::modules::llm::remote_llm::RemoteConfig;
@@ -28,10 +32,11 @@ use crate::modules::stt::PARAKEET_ROUTE;
 use crate::modules::tts::Voice;
 use crate::modules::tts::fish::FishConfig;
 use crate::think::language::Language;
-use crate::transport::{self, Input, trace_received};
+use crate::transport::{self, Wire, trace_received};
 use crate::{Error, Result};
-pub use profile::{AudioIn, AudioOut, Llm, Profile, Stt, Tts, Typed};
+pub use profile::{AudioIn, AudioOut, Llm, Observer, Pipeline, Profile, Stt, Tts, Typed};
 pub use runner::Runner;
+use wiring::TypedLines;
 
 /// How long closing the app waits for the agent's thread, so a stuck one can't keep the app open.
 const STOP_WAIT: Duration = Duration::from_secs(10);
@@ -41,12 +46,24 @@ const STOP_WAIT: Duration = Duration::from_secs(10);
 fn run(cfg: AgentConfig, shared: Arc<Shared>, events: Sender<AgentEvent>) -> Result<()> {
     let rt = tokio::runtime::Runtime::new().map_err(|e| Error::Routes(e.to_string()))?;
     // Nothing runs yet that an error would leave behind.
-    let typed_lines = wiring::typed_lines(rt.handle(), cfg.profile.typed == Typed::NormalizeSpaces)?;
+    let typed_lines = TypedLines::connect(rt.handle(), cfg.profile.typed == Typed::NormalizeSpaces)?;
     let persona = Persona::load(cfg.persona.as_deref(), cfg.language, &cfg.user_name);
-    let (parts, loading_since) = load::load(&cfg, &shared, persona, rt.handle()).inspect_err(|_| {
+    let loaded = load::load(&cfg, &shared, persona, rt.handle()).inspect_err(|_| {
         // Parakeet may have loaded before another part failed.
         rt.block_on(Route::stop(PARAKEET_ROUTE));
     })?;
+    converse(rt.handle(), &cfg, shared, events, typed_lines, loaded)
+}
+
+/// Connects the loaded parts with the conversation and waits until that ends.
+fn converse(
+    rt: &Handle,
+    cfg: &AgentConfig,
+    shared: Arc<Shared>,
+    events: Sender<AgentEvent>,
+    typed_lines: TypedLines,
+    (parts, loading_since): (wiring::Parts, Instant),
+) -> Result<()> {
     // Kept to cut the voice off at the end; the conversation reaches it through `pal.speech`.
     let (voice, output) = (parts.voice.clone(), shared.output.get().cloned());
     let (ended_tx, ended) = channel();
@@ -54,7 +71,7 @@ fn run(cfg: AgentConfig, shared: Arc<Shared>, events: Sender<AgentEvent>) -> Res
     let seen = shared.conversation.clone();
     // Before `Ready` can be sent; until Pal listens, the conversation drops what is typed.
     *shared.typed_lines() = Some(typed_lines);
-    let deployed = wiring::deploy(rt.handle(), parts, move |transport| {
+    let deployed = wiring::deploy(rt, parts, move |transport| {
         transport.prefill()?;
         let conversation = Conversation::new(config, seen, events, transport, loading_since);
         Ok(conversation_handler(conversation, voice, output, ended_tx))
@@ -80,7 +97,7 @@ fn conversation_handler(
         let input = Input::from_message(&msg);
         if let Err(e) = &input {
             eprintln!("llm_pal: {e}");
-            if !transport::from_pal(&msg) {
+            if !from_pal(&msg) {
                 return Ok(Handled::Ack);
             }
         }
@@ -149,11 +166,11 @@ struct Shared {
     output: OnceLock<Arc<PlaybackState>>,
     download: downloader::Progress,
     /// The way in for typed lines, while the routes run.
-    typed: Mutex<Option<Publisher>>,
+    typed: Mutex<Option<TypedLines>>,
 }
 
 impl Shared {
-    fn typed_lines(&self) -> std::sync::MutexGuard<'_, Option<Publisher>> {
+    fn typed_lines(&self) -> std::sync::MutexGuard<'_, Option<TypedLines>> {
         self.typed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -190,7 +207,7 @@ impl Agent {
     /// Answers `text` as if the user had said it; dropped until Pal listens.
     pub fn type_line(&self, text: &str) {
         if let Some(typed) = self.shared.typed_lines().as_ref()
-            && let Err(e) = typed.blocking_send(Input::typed(text))
+            && let Err(e) = typed.send(text.into())
         {
             eprintln!("llm_pal: typed line: {e}");
         }

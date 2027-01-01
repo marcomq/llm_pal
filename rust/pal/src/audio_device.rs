@@ -76,6 +76,11 @@ impl PlaybackState {
         self.paused.store(false, Ordering::SeqCst);
     }
 
+    #[cfg(test)]
+    pub fn paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
     pub fn written(&self) -> u64 {
         self.written.load(Ordering::SeqCst)
     }
@@ -217,6 +222,10 @@ impl Playback {
 
 #[cfg(test)]
 impl Playback {
+    pub(crate) fn state(&self) -> Arc<PlaybackState> {
+        self.state.clone()
+    }
+
     /// Without a device: the test calls the output callback itself.
     pub(crate) fn without_device(sample_rate: u32) -> (Self, impl FnMut(&mut [f32])) {
         let state = Arc::new(PlaybackState::default());

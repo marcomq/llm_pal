@@ -12,12 +12,12 @@
 //!   transcribe() ──► [pal.stt] ──► route pal_stt (modules::stt) ── Transcribed ──► inbox
 //!     in party mode: ► [pal.party] ──► route pal_party (modules::party) ── Transcribed, Overheard, Quiet ──► inbox
 //!     party() ───────► [pal.party] ◄── static + limiter, 50/s (route pal_party_tick)
-//!   prefill() read_ahead() reply() remember() cut()
-//!        └──► [pal.memory] ──► route pal_memory (modules::memory)
-//!                                │ the request with the last turns
-//!                                ▼
-//!   greet() ──► [pal.persona] ──► route pal_persona (modules::persona)
-//!                                │ messages                  │ a fixed reply's tokens
+//!   prefill() read_ahead() reply() remember() cut() greet()
+//!        └──► [pal.pipeline] ──► route pal_pipeline (modules::pipeline), which sends each request on:
+//!                 ▲              │ 1. [pal.memory] ──► route pal_memory (modules::memory) ───── FromMemory ──┐
+//!                 │              │ 2. [pal.persona] ──► route pal_persona (modules::persona) ── FromPersona ─┤
+//!                 └──────────────┼───────────────────────────────────────────────────────────────────────────┘
+//!                                │ 3. messages               │ or a fixed reply's tokens
 //!                                ▼                           │
 //!        [pal.llm] ──► route pal_llm (modules::llm) ─────────┼── Prefilled, Failed ──► inbox
 //!                      the local model thread, or a server's  │
@@ -32,6 +32,8 @@
 //!   pause() resume() ───► [pal.audio_out] ◄── static + limiter, 50/s (route pal_audio_out_tick)
 //!                                ▼
 //!                   route pal_audio_out (modules::audio_out) ─────────── Audible, Ended ──► inbox
+//!
+//!   tell() ──► [pal.events.<name>] ──► route pal_<name>, one each for the profile's observers (modules::statistics)
 //! ```
 //!
 //! - [`deploy`] starts all of it, route by route: input, the reply routes, then the conversation. The code to read
@@ -46,20 +48,24 @@ use mq_bridge::blocking_handler::{BlockingHandler, HandlerContext, ThreadedHandl
 use mq_bridge::models::{Endpoint, EndpointType, LimiterMiddleware, Middleware, StaticConfig};
 use mq_bridge::{CanonicalMessage, Handled, Publisher, Route, Topology};
 use tokio::runtime::Handle;
+use tokio::task::JoinSet;
 
 use super::binding;
+use crate::conversation::input::{Input, Report, Spoken};
+use crate::modules::Observer;
 use crate::modules::audio_in::{self, AudioIn};
 use crate::modules::audio_out::{self, AudioOut, Play};
 use crate::modules::llm::{self, Llm, ModelThread};
-use crate::modules::memory::{self, Memory};
+use crate::modules::memory::Memory;
 use crate::modules::normalize_spaces::{self, NormalizeSpaces};
 use crate::modules::party::{self, Party};
-use crate::modules::persona::{self, Persona};
+use crate::modules::persona::Persona;
+use crate::modules::pipeline::{self, Pipeline};
 use crate::modules::stt::{self, PARAKEET_ROUTE, Stt};
 use crate::modules::tts::{self, Tts, Voice};
 use crate::transport::{
-    AUDIO_IN, AUDIO_OUT, CAPACITY, INBOX, Input, LLM_IN, MEMORY, PARTY, PERSONA, Report, SPEECH, STT, Spoken, TYPED,
-    Transport, Wire, clear_topics, failed, inbox, messages, publisher, routes_error, turn_id,
+    AUDIO_IN, AUDIO_OUT, CAPACITY, INBOX, LLM_IN, MEMORY, Observers, PARTY, PERSONA, PIPELINE, SPEECH, STT, TYPED,
+    Transport, Wire, clear_topics, events_of, failed, inbox, messages, publisher, routes_error, turn_id,
 };
 use crate::{Error, Result};
 
@@ -76,6 +82,7 @@ const AUDIO_IN_TICKS_PER_S: f64 = 100.0;
 const ROUTE_STT: &str = "pal_stt";
 const ROUTE_PARTY: &str = "pal_party";
 const ROUTE_PARTY_TICK: &str = "pal_party_tick";
+const ROUTE_PIPELINE: &str = "pal_pipeline";
 const ROUTE_MEMORY: &str = "pal_memory";
 const ROUTE_PERSONA: &str = "pal_persona";
 const ROUTE_LLM: &str = "pal_llm";
@@ -84,7 +91,7 @@ const ROUTE_AUDIO_OUT: &str = "pal_audio_out";
 const ROUTE_AUDIO_OUT_TICK: &str = "pal_audio_out_tick";
 
 /// The input side first, so nothing new starts, then the reply routes.
-const STOP_ORDER: [&str; 14] = [
+const STOP_ORDER: [&str; 15] = [
     ROUTE_TYPED,
     ROUTE_AUDIO_IN_TICK,
     ROUTE_AUDIO_IN,
@@ -93,6 +100,7 @@ const STOP_ORDER: [&str; 14] = [
     ROUTE_STT,
     ROUTE_PARTY_TICK,
     ROUTE_PARTY,
+    ROUTE_PIPELINE,
     ROUTE_MEMORY,
     ROUTE_PERSONA,
     ROUTE_LLM,
@@ -109,6 +117,8 @@ pub struct Parts {
     pub stt: Stt,
     /// Only in party mode.
     pub party: Option<Party>,
+    /// The order of the steps to a reply.
+    pub pipeline: Pipeline,
     pub memory: Memory,
     pub persona: Persona,
     pub llm: Llm,
@@ -118,12 +128,15 @@ pub struct Parts {
     /// The voice of `tts`, to cut it off at the end.
     pub voice: Voice,
     pub audio_out: AudioOut,
+    /// Each with its name, which names its topic and route too.
+    pub observers: Vec<(&'static str, Observer)>,
 }
 
 /// The connected parts. Dropping it stops the routes, then the model.
 pub struct Running {
     rt: Handle,
     model: Option<ModelThread>,
+    observers: Vec<String>,
 }
 
 impl Drop for Running {
@@ -132,6 +145,12 @@ impl Drop for Running {
             for route in STOP_ORDER.into_iter().chain([PARAKEET_ROUTE]) {
                 Route::stop(route).await;
             }
+            // Side by side: mq-bridge gives one that hangs 5 s.
+            let mut stopping = JoinSet::new();
+            for route in std::mem::take(&mut self.observers) {
+                stopping.spawn(async move { Route::stop(&route).await });
+            }
+            while stopping.join_next().await.is_some() {}
         });
         self.model = None;
     }
@@ -145,9 +164,25 @@ pub fn deploy<H: BlockingHandler>(
     conversation: impl FnOnce(Transport) -> Result<H>,
 ) -> Result<Running> {
     clear_topics();
-    let Parts { normalize_spaces, audio_in, stt, party, memory, persona, llm, model, tts, audio_out, .. } = parts;
+    let Parts {
+        normalize_spaces,
+        audio_in,
+        stt,
+        party,
+        pipeline,
+        memory,
+        persona,
+        llm,
+        model,
+        tts,
+        audio_out,
+        observers,
+        ..
+    } = parts;
     // From here on, an error stops what already runs.
-    let running = Running { rt: rt.clone(), model };
+    let route_of = |observer: &str| format!("pal_{observer}");
+    let names: Vec<&str> = observers.iter().map(|(name, _)| *name).collect();
+    let running = Running { rt: rt.clone(), model, observers: names.iter().map(|name| route_of(name)).collect() };
     let said = from_tts(rt)?;
 
     // The reply side's handlers come first: the conversation needs their cancel handles. Each reports to
@@ -157,7 +192,7 @@ pub fn deploy<H: BlockingHandler>(
         let to_inbox = Arc::new(publisher(INBOX).await?);
         let (events, to_transcripts) = (to_inbox.clone(), to_inbox.clone());
         let report: Report = Arc::new(move |s: Spoken| {
-            if let Err(e) = to_inbox.blocking_send(s.to_message()) {
+            if let Err(e) = to_inbox.blocking_send(Input::Spoken(s).to_message()) {
                 eprintln!("llm_pal: report: {e:#}");
             }
         });
@@ -167,12 +202,12 @@ pub fn deploy<H: BlockingHandler>(
         let to_party = if party.is_some() { Some(publisher(PARTY).await?) } else { None };
         let party_handler = party.map(|party| ThreadedHandler::new(overhearer(party, to_transcripts.clone())));
         let stt_handler = ThreadedHandler::new(transcriber(stt, to_transcripts, to_party));
-        let memory_handler = ThreadedHandler::new(rememberer(memory, publisher(PERSONA).await?, report.clone()));
-        let to_model = (publisher(LLM_IN).await?, publisher(SPEECH).await?);
-        let persona_handler = ThreadedHandler::new(impersonator(persona, to_model.0, to_model.1, report.clone()));
+        let memory_handler = ThreadedHandler::new(rememberer(memory, publisher(PIPELINE).await?, report.clone()));
+        let persona_handler = ThreadedHandler::new(impersonator(persona, publisher(PIPELINE).await?, report.clone()));
+        let pipeline_handler = ThreadedHandler::new(conductor(pipeline, Steps::connect().await?, report.clone()));
         let heard = report.clone();
         let audio_in = binding::handler(ROUTE_AUDIO_IN, audio_in, move |event: audio_in::Out| {
-            events.blocking_send(event.to_message()).map(|_| ()).map_err(routes_error)
+            events.blocking_send(Input::Event(event).to_message()).map(|_| ()).map_err(routes_error)
         });
         let audio_in_handler = ThreadedHandler::new(failure_ends_audio(audio_in, report.clone()));
         let audio_out = binding::handler(ROUTE_AUDIO_OUT, audio_out, move |out| {
@@ -181,16 +216,18 @@ pub fn deploy<H: BlockingHandler>(
         });
         let audio_out_handler = ThreadedHandler::new(failure_ends_audio(audio_out, report));
         let cancels = vec![
+            pipeline_handler.cancel_handle(),
             memory_handler.cancel_handle(),
             persona_handler.cancel_handle(),
             llm_handler.cancel_handle(),
             speak_handler.cancel_handle(),
         ];
-        let transport = Transport::connect(rt.clone(), cancels, party_handler.is_some()).await?;
+        let transport = Transport::connect(rt.clone(), cancels, party_handler.is_some(), Observers::new(names)).await?;
         Ok::<_, mq_bridge::anyhow::Error>((
             transport,
             stt_handler,
             party_handler,
+            pipeline_handler,
             memory_handler,
             persona_handler,
             llm_handler,
@@ -203,6 +240,7 @@ pub fn deploy<H: BlockingHandler>(
         transport,
         stt_handler,
         party_handler,
+        pipeline_handler,
         memory_handler,
         persona_handler,
         llm_handler,
@@ -212,7 +250,7 @@ pub fn deploy<H: BlockingHandler>(
     ) = reply.map_err(routes_error)?;
     let conversation_handler = ThreadedHandler::new(conversation(transport)?);
 
-    let topic = |name| Endpoint::new_memory(name, CAPACITY);
+    let topic = |name: &str| Endpoint::new_memory(name, CAPACITY);
     let (normalizes, parties) = (normalize_spaces.is_some(), party_handler.is_some());
     let stops = STOP_ORDER.into_iter().filter(move |route| match *route {
         ROUTE_TYPED => normalizes,
@@ -227,6 +265,7 @@ pub fn deploy<H: BlockingHandler>(
         .route(ROUTE_AUDIO_OUT, Route::handled_by(topic(AUDIO_OUT), audio_out_handler))
         .route(ROUTE_AUDIO_OUT_TICK, ticker(TICKS_PER_S, topic(AUDIO_OUT)))
         .route(ROUTE_STT, Route::handled_by(topic(STT), stt_handler))
+        .route(ROUTE_PIPELINE, Route::handled_by(topic(PIPELINE), pipeline_handler))
         .route(ROUTE_MEMORY, Route::handled_by(topic(MEMORY), memory_handler))
         .route(ROUTE_PERSONA, Route::handled_by(topic(PERSONA), persona_handler))
         .route(ROUTE_LLM, Route::handled_by(topic(LLM_IN), llm_handler))
@@ -240,6 +279,12 @@ pub fn deploy<H: BlockingHandler>(
             .route(ROUTE_PARTY, Route::handled_by(topic(PARTY), handler))
             .route(ROUTE_PARTY_TICK, ticker(TICKS_PER_S, topic(PARTY)));
     }
+    for (name, observer) in observers {
+        // A failure is only logged: nobody waits for an observer.
+        let handler = reporting(binding::handler(name, observer, |out| match out {}), |_, _| {});
+        let events = topic(&events_of(name));
+        topology = topology.route(route_of(name), Route::handled_by(events, ThreadedHandler::new(handler)));
+    }
     let topology =
         topology.route(ROUTE_CONVERSATION, Route::handled_by(inbox(), conversation_handler)).stop_order(stops);
     rt.block_on(topology.deploy()).map_err(|e| Error::Routes(format!("{:#}", e.source)))?;
@@ -247,14 +292,31 @@ pub fn deploy<H: BlockingHandler>(
 }
 
 /// Where typed lines go: to the conversation, or through `normalize_spaces` first.
-pub(super) fn typed_lines(rt: &Handle, normalized: bool) -> Result<Publisher> {
-    rt.block_on(publisher(if normalized { TYPED } else { INBOX })).map_err(routes_error)
+pub(super) struct TypedLines {
+    pub(super) to: Publisher,
+    normalized: bool,
+}
+
+impl TypedLines {
+    pub(super) fn connect(rt: &Handle, normalized: bool) -> Result<Self> {
+        let to = rt.block_on(publisher(if normalized { TYPED } else { INBOX })).map_err(routes_error)?;
+        Ok(Self { to, normalized })
+    }
+
+    pub(super) fn send(&self, text: String) -> Result<()> {
+        let line = if self.normalized {
+            normalize_spaces::In::Line { text }.to_message()
+        } else {
+            Input::Typed(text).to_message()
+        };
+        self.to.blocking_send(line).map(|_| ()).map_err(routes_error)
+    }
 }
 
 /// The handler of `[pal.typed]`: the line goes on to the conversation as if it had come directly.
 fn normalizer(module: NormalizeSpaces, to_inbox: Publisher) -> impl BlockingHandler {
     let normalize = binding::handler(ROUTE_TYPED, module, move |normalize_spaces::Out::Line { text }| {
-        to_inbox.blocking_send(Input::typed(&text)).map(|_| ()).map_err(routes_error)
+        to_inbox.blocking_send(Input::Typed(text).to_message()).map(|_| ()).map_err(routes_error)
     });
     // No turn has begun yet, so a lost line is only logged.
     reporting(normalize, |_, _| {})
@@ -275,7 +337,9 @@ pub(crate) fn replier(llm: Llm, to_speech: Publisher, report: Report) -> impl Bl
     let to_inbox = report.clone();
     let llm = binding::handler(ROUTE_LLM, llm, move |out| {
         match out {
-            llm::Out::Token(token) => to_speech.blocking_send(token.to_message()).map(|_| ()).map_err(routes_error)?,
+            llm::Out::Token(token) => {
+                to_speech.blocking_send(tts::In::Token(token).to_message()).map(|_| ()).map_err(routes_error)?
+            }
             llm::Out::Prefilled => to_inbox(Spoken::Prefilled),
         }
         Ok(())
@@ -283,32 +347,51 @@ pub(crate) fn replier(llm: Llm, to_speech: Publisher, report: Report) -> impl Bl
     failure_ends_turn(llm, report)
 }
 
-/// The handler of `[pal.memory]`: a request goes on to the persona with the turns before it.
-pub(crate) fn rememberer(memory: Memory, to_persona: Publisher, report: Report) -> impl BlockingHandler {
-    let memory = binding::handler(ROUTE_MEMORY, memory, move |memory::Out::Request { request, history }| {
-        let request = persona::In::Request { request, history };
-        to_persona.blocking_send(request.to_message()).map(|_| ()).map_err(routes_error)
+/// Where the pipeline can send a request next.
+pub(crate) struct Steps {
+    memory: Publisher,
+    persona: Publisher,
+    llm: Publisher,
+    speech: Publisher,
+}
+
+impl Steps {
+    pub(crate) async fn connect() -> mq_bridge::anyhow::Result<Self> {
+        Ok(Self {
+            memory: publisher(MEMORY).await?,
+            persona: publisher(PERSONA).await?,
+            llm: publisher(LLM_IN).await?,
+            speech: publisher(SPEECH).await?,
+        })
+    }
+}
+
+/// The handler of `[pal.pipeline]`: each step's module gets what the pipeline has for it.
+pub(crate) fn conductor(pipeline: Pipeline, steps: Steps, report: Report) -> impl BlockingHandler {
+    let pipeline = binding::handler(ROUTE_PIPELINE, pipeline, move |out| {
+        let sent = match out {
+            pipeline::Out::Memory(input) => steps.memory.blocking_send(input.to_message()),
+            pipeline::Out::Persona(input) => steps.persona.blocking_send(input.to_message()),
+            pipeline::Out::Llm(input) => steps.llm.blocking_send(input.to_message()),
+            pipeline::Out::Tts(token) => steps.speech.blocking_send(tts::In::Token(token).to_message()),
+        };
+        sent.map(|_| ()).map_err(routes_error)
+    });
+    failure_ends_turn(pipeline, report)
+}
+
+/// The handler of `[pal.memory]`: what it gives back goes to the pipeline.
+pub(crate) fn rememberer(memory: Memory, to_pipeline: Publisher, report: Report) -> impl BlockingHandler {
+    let memory = binding::handler(ROUTE_MEMORY, memory, move |out| {
+        to_pipeline.blocking_send(pipeline::In::FromMemory(out).to_message()).map(|_| ()).map_err(routes_error)
     });
     failure_ends_turn(memory, report)
 }
 
-/// The handler of `[pal.persona]`: a fixed reply goes to the voice, everything else to the model.
-pub(crate) fn impersonator(
-    persona: Persona,
-    to_llm: Publisher,
-    to_speech: Publisher,
-    report: Report,
-) -> impl BlockingHandler {
+/// The handler of `[pal.persona]`: what it gives back goes to the pipeline.
+pub(crate) fn impersonator(persona: Persona, to_pipeline: Publisher, report: Report) -> impl BlockingHandler {
     let persona = binding::handler(ROUTE_PERSONA, persona, move |out| {
-        let request = match out {
-            persona::Out::Token(token) => {
-                return to_speech.blocking_send(token.to_message()).map(|_| ()).map_err(routes_error);
-            }
-            persona::Out::Prefill { messages } => llm::In::Prefill { messages },
-            persona::Out::ReadAhead { id, messages, mark } => llm::In::ReadAhead { id, messages, mark },
-            persona::Out::Reply { turn, messages } => llm::In::Reply { turn, messages },
-        };
-        to_llm.blocking_send(request.to_message()).map(|_| ()).map_err(routes_error)
+        to_pipeline.blocking_send(pipeline::In::FromPersona(out).to_message()).map(|_| ()).map_err(routes_error)
     });
     failure_ends_turn(persona, report)
 }
@@ -317,11 +400,11 @@ pub(crate) fn impersonator(
 fn overhearer(party: Party, to_inbox: Arc<Publisher>) -> impl BlockingHandler {
     let party = binding::handler(ROUTE_PARTY, party, move |out| {
         let input = match out {
-            party::Out::ForPal { id, text } => Input::transcribed(&id.to_string(), Ok(&text)),
-            party::Out::Overheard { id, text } => Input::overheard(id, &text),
-            party::Out::Quiet { talk, prompt } => Input::quiet(&talk, &prompt),
+            party::Out::ForPal { id, text } => Input::Transcribed { id, text: Ok(text) },
+            party::Out::Overheard { id, text } => Input::Overheard { id, text },
+            party::Out::Quiet { talk, prompt } => Input::Quiet { talk, prompt },
         };
-        to_inbox.blocking_send(input).map(|_| ()).map_err(routes_error)
+        to_inbox.blocking_send(input.to_message()).map(|_| ()).map_err(routes_error)
     });
     // The conversation notices a transcript that never comes (`TRANSCRIPT_WAIT`).
     reporting(party, |_, _| {})
@@ -334,12 +417,14 @@ pub(crate) fn transcriber(stt: Stt, to_inbox: Arc<Publisher>, to_party: Option<P
     let stt = binding::handler(ROUTE_STT, stt, move |stt::Out::Transcribed { id, text }| {
         let sent = match &to_party {
             Some(party) => party.blocking_send(party::In::Heard { id, text }.to_message()),
-            None => to_inbox.blocking_send(Input::transcribed(&id.to_string(), Ok(&text))),
+            None => to_inbox.blocking_send(Input::Transcribed { id, text: Ok(text) }.to_message()),
         };
         sent.map(|_| ()).map_err(routes_error)
     });
     reporting(stt, move |id, error| {
-        if let Err(e) = failures.blocking_send(Input::transcribed(&id, Err(&error))) {
+        // An unreadable request has no id: the conversation notices that no text comes (`TRANSCRIPT_WAIT`).
+        let Ok(id) = id.parse() else { return };
+        if let Err(e) = failures.blocking_send(Input::Transcribed { id, text: Err(error) }.to_message()) {
             eprintln!("llm_pal: report: {e:#}");
         }
     })
@@ -352,7 +437,7 @@ pub fn from_tts(rt: &Handle) -> Result<impl Fn(tts::Out) -> Result<()> + Send + 
         .block_on(async { Ok((publisher(AUDIO_OUT).await?, publisher(INBOX).await?)) })
         .map_err(|e: mq_bridge::anyhow::Error| routes_error(e))?;
     let report = move |spoken: Spoken| {
-        if let Err(e) = inbox.blocking_send(spoken.to_message()) {
+        if let Err(e) = inbox.blocking_send(Input::Spoken(spoken).to_message()) {
             eprintln!("llm_pal: report: {e:#}");
         }
     };
@@ -405,10 +490,8 @@ fn reporting(
 
 /// Ticks for the topic `to`; one per batch, as a static source fills the whole batch at once.
 fn ticker(per_s: f64, to: Endpoint) -> Route {
-    let mut ticker = Endpoint::from(EndpointType::Static(StaticConfig {
-        metadata: [(messages::TICK.0.to_string(), messages::TICK.1.to_string())].into(),
-        ..StaticConfig::default()
-    }));
+    let mut ticker =
+        Endpoint::from(EndpointType::Static(StaticConfig { body: messages::TICK.into(), ..StaticConfig::default() }));
     ticker.middlewares.push(Middleware::Limiter(LimiterMiddleware { messages_per_second: per_s }));
     Route::new(ticker, to).with_batch_size(1)
 }
@@ -439,7 +522,7 @@ mod tests {
 
     #[test]
     fn a_handler_error_or_panic_fails_its_turn() {
-        let token = || Token::piece("turn-1", 0, "x").to_message();
+        let token = || tts::In::Token(Token::piece("turn-1", 0, "x")).to_message();
         let error = |_: CanonicalMessage, _: &HandlerContext| Err(failed("gone"));
         let panic =
             |_: CanonicalMessage, _: &HandlerContext| -> std::result::Result<Handled, HandlerError> { panic!("boom") };
@@ -451,6 +534,6 @@ mod tests {
     #[test]
     fn a_handler_that_succeeds_reports_nothing() {
         let fine = |_: CanonicalMessage, _: &HandlerContext| Ok(Handled::Ack);
-        assert!(failures_of(fine, Token::piece("turn-1", 0, "x").to_message()).is_empty());
+        assert!(failures_of(fine, tts::In::Token(Token::piece("turn-1", 0, "x")).to_message()).is_empty());
     }
 }

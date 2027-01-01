@@ -28,7 +28,7 @@ use crate::transport::Token;
 /// Any implementation, as the app chose it.
 pub type Tts = Box<dyn Module<In = In, Out = Out>>;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum In {
     /// A piece of a reply; a cancel of its turn drops those that wait.
     Token(Token),

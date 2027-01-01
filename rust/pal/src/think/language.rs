@@ -31,6 +31,9 @@ pub struct Profile {
     pub filler: &'static [&'static str],
     /// Lowercase words after which a sentence goes on.
     pub continues: &'static [&'static str],
+    /// What someone says who only listens, in lowercase words; a hum such as "mhm" always counts. Speech recognition
+    /// writes such short German sounds in English, too.
+    pub listening: &'static [&'static str],
     /// Lowercase openings of a question that proposes something; their negation denies nothing.
     pub suggestions: &'static [&'static str],
     /// Prosody tag names, in the order of `prosody_tags::Tag`.

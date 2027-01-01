@@ -31,7 +31,7 @@ const CANCEL_POLL: Duration = Duration::from_millis(50);
 /// Any implementation, as the app chose it.
 pub type Llm = Box<dyn Module<In = In, Out = Out>>;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum In {
     /// Read these messages into the model's cache; no reply.
     Prefill {

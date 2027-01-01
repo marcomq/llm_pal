@@ -2,7 +2,7 @@
 
 Knowledge for working on Pal. The app is called **Pal**; the assistant calls itself **KITT** (persona) and addresses
 the user by name (default "Michael", spoken "Maikel"). Rust workspace in `rust/`, Godot app in `godot/`. See
-`README.md` for build commands and licenses.
+`README.md` for build commands and licenses, `ARCHITECTURE.md` and `docs/` for the overview: keep them true with the code.
 
 Godot is an optional frontend enabled by default. Keep Godot types and signals in its adapter.
 Shared tasks must work without the engine. Test both `cargo test --release -p pal --lib` and
@@ -13,7 +13,7 @@ use the same application operations. Keep workflow decisions out of frontend ada
 
 | Path | Role |
 |---|---|
-| `rust/pal` | The app, one crate. `godot.rs` `PalNode` (entry), `conversation/` the main loop, `think/` per-language texts and prosody tags, `modules/` one folder per part with one input, one output and one handler (`audio_in`: microphone → speech events, `stt`: speech → text, `party`: is a line for Pal, `memory`: the last turns, `persona`: fixed reply or prompt, `llm`: prompt → tokens, `tts`: tokens → sentences → sound, `audio_out`: plays and reports), `app/` loads the parts, connects them over mq-bridge (`wiring.rs`) and stops them, `transport.rs` the conversation's way to them and the messages, `downloader.rs` models, `platform/` Android vs. desktop |
+| `rust/pal` | The app, one crate. `godot.rs` `PalNode` (entry), `conversation/` the main loop, `think/` per-language texts and prosody tags, `modules/` one folder per part with one input, one output and one handler (`audio_in`: microphone → speech events, `stt`: speech → text, `party`: is a line for Pal, `pipeline`: the steps to a reply, `memory`: the last turns, `persona`: fixed reply or prompt, `llm`: prompt → tokens, `tts`: tokens → sentences → sound, `audio_out`: plays and reports, `statistics`: an observer), `app/` loads the parts, connects them over mq-bridge (`wiring.rs`) and stops them, `transport.rs` the conversation's way to them and the messages, `downloader.rs` models, `platform/` Android vs. desktop |
 | `rust/pal-tts` | Kyutai Pocket TTS, copied from kyutai-labs/pocket-tts. Don't reformat or edit except for marked "pal-tts change" spots |
 | `scripts/llm_bench` | Separate crate `llm-bench`, not in the workspace or the APK, no Pal dependency: benchmark of local GGUF models through llama.cpp. Manifests, results and report scripts in the same folder |
 | `godot/` | UI (`main.gd`, `main.tscn`), settings form (`settings.gd`), KITT shader |
@@ -43,13 +43,14 @@ the voice off and drops the conversation, then the agent's thread drops `wiring:
    prosody. `SetVoiceActive` tells it when Pal speaks, for `BargeIn` and `during_output`.
 2. **Events** (`modules/audio_in/event.rs`): `SpeechStart`, `Pause(Segment)`, `Segment(Segment)`, `Resume`, `BargeIn`,
    `Hearing(bool)`, `Opened`, `Live`, `Lost`, as mq-bridge messages. With the reply routes' `Spoken` reports they reach
-   the conversation as `transport::Input`.
+   the conversation as `Input` (`conversation/input.rs`).
 3. **Pause vs. segment**: `Pause` means a short pause; the reply is prepared but held (`early`). `Segment` means the
    user finished. A held reply is released on the segment's end or discarded if the user goes on; then the local
    model reads its line up to the last word ahead (`drop_turn` → `Transport::read_ahead`), so the reply to the next
    pause reads only from there on (`LlmSession::read_ahead`). The segmenter's pause is 300 ms, where Smart Turn
    may also end the turn. If the user speaks again before the reply is heard, its voice waits (`go_on`): words
    drop the reply, and its speech (`Prepared.pcm`) goes into `carry`, so one reply answers both; no words: it plays.
+   A turn therefore ends only once its reply is complete and heard (`Turn.complete`).
 4. **STT**: the module `modules/stt` (`parakeet`; `scripted` for tests), asked over `pal.stt` with an id, answers with
    `Input::Transcribed`. Until then the conversation is in `Phase::Transcribing` (`conversation/transcript.rs`): what
    comes meanwhile waits in order, except device events and `stop`. Parakeet TDT runs in the mq-bridge-onnx custom
@@ -62,10 +63,10 @@ the voice off and drops the conversation, then the agent's thread drops `wiring:
    `UNFINISHED_WAIT`. If the user goes on, the audio is kept in `carry` and put before the next segment.
 6. **User line**: `prosody_tags::user_line(text, tags)`: transcript + prosody tags (`prosody_tags.rs`). The tags go
    last, so a line that grows keeps its start. This line goes into the history and the UI (`AgentEvent::Heard`).
-7. **Request**: `transport.reply(turn, said, line, early)` → `pal.memory` adds the last turns (`modules/memory`) →
-   `pal.persona`. The conversation doesn't know whether a fixed reply or the model answers.
-   **Fixed replies** (no LLM): `joke`, `quip`, `pooled` in `modules/persona/replies.rs`, sent as tokens to
-   `pal.speech`. Texts in
+7. **Request**: `transport.reply(turn, said, line, early)` → `pal.pipeline` (`modules/pipeline`, the one `match` that says
+   what comes next) → `pal.memory` adds the last turns → back → `pal.persona` → back. The conversation doesn't know whether a fixed reply or the model answers.
+   **Fixed replies** (no LLM): `joke`, `quip`, `pooled` in `modules/persona/replies.rs`, sent as tokens through
+   the pipeline to `pal.speech`. Texts in
    `think/language/` (`kitt_*.txt`, `de.rs`, `en.rs`). `pooled` only matches lines negated
    like the transcript. Quips may use `{time}`, `{weekday}`, `{date}`, `{duration}` (`modules/persona/placeholders.rs`, said per
    language by `Profile.clock`). Once Pal listens, it says `Profile.greeting` (`Conversation::greet`) as turn 0,
@@ -74,7 +75,7 @@ the voice off and drops the conversation, then the agent's thread drops `wiring:
    `facts()`. The result goes only into this turn's prompt, never into the history. It runs before every LLM reply,
    so its time adds directly to `first_sentence_ms`.
 9. **Prompt**: `Persona::messages(history, line)` = `context(history)` (system prompt, sample turns, history) + the user line.
-10. **Reply**: the messages go to `pal.llm` and on through the reply routes (`app/wiring.rs`) → sentences → TTS.
+10. **Reply**: the messages go through the pipeline to `pal.llm` and on through the reply routes (`app/wiring.rs`) → sentences → TTS.
 11. **After the turn**: `transport.remember(turn, line, reply)`, then `transport.prefill()` warms the LLM cache
     for the next turn.
 
@@ -83,6 +84,11 @@ running reply is cancelled once the speech yields a `Pause` or `Segment`. Words 
 cut the last reply in the history to the sentences that began to play (counted from `Spoken::Audible`,
 `transport.cut`). No
 words, or room talk in party mode, or `RESUME_AFTER` of quiet without a segment: the voice goes on.
+
+A "mhm", "aha" or "ja" over Pal's voice, or before a reply is heard, counts as no words (`only_listens` in
+`conversation/barge_in.rs`, words in `Profile.listening`): only such words, no question mark, at most 2.5 s. It is an
+answer if one of the last two sentences heard asked something (`asked`), and while Pal is silent. Parakeet writes these
+sounds in English even for German ("Aha" → "Uh-huh."), so the German list has both.
 
 **Party mode** (`AgentConfig.party`, `modules/party`: every transcript passes through it and comes back as
 `Transcribed` or `Overheard`): after step 6 a line that neither calls Pal
@@ -100,16 +106,20 @@ break (`forced_split`) are dropped.
 Topics, routes and reports: the diagram at the top of `app/wiring.rs`. What it doesn't show:
 
 - Each route runs its handler in a `ThreadedHandler`, on a thread of its own.
-- A new module: copy `modules/normalize_spaces/`, whose doc lists the steps. It can sit on the way of typed lines
+- A new module: copy `modules/template/`, whose doc lists the steps. `normalize_spaces` is a finished small one: it can sit on the way of typed lines
   (`Profile.typed`, off in the app); `app/tests.rs` shows that the profile alone puts it there.
-- One type per topic in `transport/messages.rs`. Data carries the turn in `correlation_id` (a cancel skips it),
+- Observers (`Profile.observers`, off in the app) get `Fact`s (`transport/facts.rs`, sent with `Conversation::tell`), each over a
+  queue of its own `pal.events.<name>`: never waited for, lost when full, never what was said. A new decision about a
+  turn that others may want to know gets its `Happened` variant.
+- One type per topic, with its reader: `Input` in `conversation/input.rs`, each module's `In` in its `mod.rs`. What several
+  share (`Token`, `Request`, `Message`) is in `transport/messages.rs`. Data carries the turn in `correlation_id` (a cancel skips it),
   control messages (`Hold`/`Release`/`Discard`/`Stop`, and all of `pal.audio_out`) under `turn` (never skipped).
   `interrupt`/`discard` cancel a turn in all routes.
 - The conversation reaches the voice only over `pal.speech` and `pal.audio_out`; the conversation's route handler (`conversation_handler`)
   keeps a `Voice` clone only to cut it off at the end. A fixed reply takes the same path as the model's.
-- **Tokens** on `pal.speech` use mq-bridge's `stream_to` format for every source (server, local model, canned):
-  `correlation_id` = turn, `mqb.stream.index`, `mqb.stream.end`; the last token's `mqb.stream.status` is
-  `complete`, `error` (payload = error text) or `cancelled`.
+- **Messages** are made by serde from the type (`Wire` in `transport/wire.rs`): JSON, or raw samples with the JSON in the
+  metadata `head`. Never match kinds as strings by hand. A module's `wire.rs` says only its topic, whether a cancel skips
+  a message (`Key`) and where its sound is. A server's `stream_to` tokens become `Token`s in `modules/llm/server.rs`.
 - The tick routes need batch size 1, else `static` fills the whole batch at once.
 - `wiring::deploy` declares all routes as one `Topology`: they start in declaration order and stop in
   `STOP_ORDER`, after a failed start as at the normal end (`Running`).
@@ -225,7 +235,7 @@ before a new module or larger feature, `fix` for a bug, `finish` before handing 
 
 - `./build.sh setup | test | godot | android | release | install | version` (see `README.md`).
 - Everything builds in release (one build cache with `build.sh`): `cargo check --release`, unit tests
-  `cargo test --release -p pal --lib`; the app as a whole from a typed line to its reply, with a scripted model and without sound, in `app/tests.rs`; the phases over the topics in `conversation/tests.rs` (no models,
+  `cargo test --release -p pal --lib`; the app as a whole from a typed line to its reply, with a scripted model and without sound, in `app/tests.rs`; what a user lives through, from the microphone's events to the samples played, in `app/scenarios.rs` (a new report from the user starts there); the phases over the topics in `conversation/tests.rs` (no models,
   no sound, STT a fake route) and under generated input orders in `conversation/properties.rs` (a new failure goes into
   `rust/pal/proptest-regressions/`, commit it); model tests in `pal/tests/main.rs`. Tests needing models or a
   speaker are `#[ignore]`d (`reply::` speaks through the speakers and is timing-sensitive).
@@ -234,14 +244,15 @@ before a new module or larger feature, `fix` for a bug, `finish` before handing 
   a short pause, then the end (held reply plays); a pause, then going on (one reply to the whole); a finished
   question, then more before the reply is heard (one reply to both); a sentence
   ending in "und …", then more; barge-in with words (stops, history cut) and without (a cough: goes on after
-  ~1.2 s); a joke; party talk without "KITT", silence, then with "KITT"; demo mode with people talking over the reply (it goes on); an unreachable server (fallback or
+  ~1.2 s); a "mhm" (goes on), a "ja" after his question (answered); a joke; party talk without "KITT", silence, then with "KITT"; demo mode with people talking over the reply (it goes on); an unreachable server (fallback or
   `reply_failed`); the microphone gone (message, no hang).
 - Format with `cargo fmt -p pal`. A plain `cargo fmt` also reformats `pal-tts`.
 
 ## Rules for changes
 
 - Latency: `first_sentence_ms` (end of speech → first spoken sentence) must not rise noticeably. Measure it with the
-  `turn_done` signal or the `llm_pal:` log lines.
+  `turn_done` signal or the `llm_pal:` log lines. Why Pal paused, went on or ignored speech: the conversation trace
+  (`RUST_LOG=pal::trace=debug`, `docs/verification.md`). A new decision gets its `trace` line, never with what was said.
 - Per-language texts, word lists and number words belong in `think/language/`, not in code.
 - Don't call paid APIs (OpenAI, Anthropic) in tests without asking.
 - The four rules of the conversation: every part is a route handler reading one topic; everything the control

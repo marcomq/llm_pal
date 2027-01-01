@@ -4,14 +4,24 @@
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use super::barge_in::only_listens;
 use super::{AgentEvent, Conversation, Phase};
 use crate::modules::audio_in::event::Segment;
 use crate::modules::party;
 use crate::think::prosody_tags;
+use crate::transport::ReplyEnd;
 
 impl Conversation {
-    /// The words of the speech; `None` if nothing was understood.
-    pub(super) fn words(&mut self, seg: &Segment, early: bool, text: String, for_pal: bool) -> Option<Words> {
+    /// The words of the speech; `None` if nothing was understood, or if the user only listens to Pal's voice. After a
+    /// question of his (`answers`), a "yes" is an answer.
+    pub(super) fn words(
+        &mut self,
+        seg: &Segment,
+        early: bool,
+        text: String,
+        for_pal: bool,
+        answers: bool,
+    ) -> Option<Words> {
         // `seg.pcm` already starts with the carry; a final segment uses it up, whatever its transcript.
         if !early {
             self.carry = None;
@@ -22,9 +32,11 @@ impl Conversation {
         {
             eprintln!("llm_pal: recording to {}: {e}", dir.display());
         }
-        if text.is_empty() {
+        let listens = for_pal && !answers && self.speaking() && only_listens(&text, seg, self.cfg.language);
+        if text.is_empty() || listens {
             if !early {
-                self.resume_barged();
+                self.trace(if listens { "the user only listens" } else { "nothing understood" });
+                self.resume_barged("voice goes on: no words");
             }
             return None;
         }
@@ -43,7 +55,8 @@ impl Conversation {
             } else {
                 self.tell_party(party::In::Overheard { text });
                 self.send(AgentEvent::Heard(line));
-                self.resume_barged();
+                self.trace("not answered: room talk");
+                self.resume_barged("voice goes on: room talk");
             }
             return Phase::Listening;
         }
@@ -65,7 +78,7 @@ impl Conversation {
         }
         let mut replying = false;
         match phase {
-            Phase::Replying(t) if t.held => drop(self.drop_turn(t)),
+            Phase::Replying(t) if t.held => drop(self.drop_turn(t, ReplyEnd::Dropped)),
             // Kept as said so far; `interrupt_last_reply` cuts it to what was heard.
             Phase::Replying(t) => {
                 self.transport.cancel(&t.id);

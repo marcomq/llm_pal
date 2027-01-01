@@ -19,6 +19,7 @@
 mod answer;
 mod barge_in;
 mod follow;
+pub mod input;
 #[cfg(test)]
 mod perf;
 #[cfg(test)]
@@ -40,9 +41,11 @@ use crate::modules::audio_in::event::{Event, Segment};
 use crate::modules::party;
 use crate::think::language::Language;
 use crate::think::prosody_tags::ProsodyTags;
-use crate::transport::{Input, Spoken, Transport};
+use crate::transport::messages::turn_number;
+use crate::transport::{Happened, Transport};
 use crate::{Error, Result};
 use answer::Words;
+use input::{Input, Spoken};
 use transcript::Transcribing;
 use turn::{Timing, Turn};
 
@@ -53,7 +56,9 @@ impl Conversation {
         if self.quit() {
             return Err(Error::Stopped);
         }
+        self.transport.check_backlog()?;
         match &input {
+            Input::Event(Event::SpeechStart { .. }) => self.tell(Happened::SpeechStarted),
             Input::Event(Event::Hearing(hearing)) => {
                 self.hearing = *hearing;
                 self.shared.hearing.store(*hearing, Ordering::Relaxed);
@@ -102,7 +107,10 @@ impl Conversation {
                 }
             }
             // The text is still there to read, so the turn goes on.
-            Input::Spoken(Spoken::Unvoiced { sentence, error, .. }) if self.voice.contains(sentence) => {
+            Input::Spoken(Spoken::Unvoiced { turn, sentence, error }) if self.voice.contains(sentence) => {
+                if let Some(turn) = turn_number(turn) {
+                    self.tell(Happened::VoiceFailed { turn });
+                }
                 self.send(AgentEvent::ReplyFailed(error.clone()));
             }
             // No `Phase::Replying` follows the greeting, so its reports are passed on here.
@@ -116,6 +124,8 @@ impl Conversation {
                 self.greeting = false;
                 self.send(AgentEvent::ReplyFailed(error.clone()));
             }
+            // A greeting without a word: no voice will end it.
+            Input::Spoken(Spoken::Done { turn }) if turn == GREETING_TURN && !self.speaking() => self.greeting = false,
             _ => {}
         }
         let phase = match (std::mem::replace(&mut self.phase, Phase::Listening), input) {
@@ -132,6 +142,7 @@ impl Conversation {
                 Phase::Unfinished { seg, .. },
                 input @ Input::Event(Event::SpeechStart { .. } | Event::Pause(_) | Event::Segment(_)),
             ) => {
+                self.trace("the user goes on with the unfinished sentence");
                 self.carry = Some(seg.pcm);
                 self.listening(input)
             }
@@ -366,8 +377,28 @@ impl Conversation {
     fn send(&self, event: AgentEvent) {
         let _ = self.events.send(event);
     }
+
+    /// Tells the observers.
+    fn tell(&self, what: Happened) {
+        self.transport.tell(what);
+    }
+
+    /// The conversation trace: what was decided and why, never what was said. Off unless the log filter has
+    /// `pal::trace=debug`. Speech that has no turn yet counts to the last one.
+    fn trace(&self, decided: &'static str) {
+        tracing::debug!(target: TRACE, turn = self.turns, "{decided}");
+    }
+
+    /// Speech Pal doesn't answer.
+    fn ignored(&self, why: &'static str) {
+        self.trace(why);
+        self.tell(Happened::Ignored);
+        self.send(AgentEvent::Ignored);
+    }
 }
 
+/// The conversation trace in the log filter.
+pub(crate) const TRACE: &str = "pal::trace";
 /// The greeting's turn id, before the first turn.
 const GREETING_TURN: &str = "turn-0";
 /// Demo mode: speech whose transcript isn't ready this long after it was heard is dropped.

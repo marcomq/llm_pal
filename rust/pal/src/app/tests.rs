@@ -1,27 +1,29 @@
 //! The app from a typed line to its reply, started as Godot starts it: the same loading, routes and handlers. Only the
 //! model's replies are scripted, and nothing makes a sound. No model file and no device is there.
 
-use std::sync::mpsc::RecvTimeoutError;
+use std::convert::Infallible;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
 use mq_bridge::Caller;
 use mq_bridge::models::Endpoint;
 
 use super::*;
+use crate::conversation::input::Spoken;
 use crate::conversation::tests::take_turn;
 use crate::modules::audio_in::{self, Features, Segment};
 use crate::modules::llm::remote_llm::Provider;
 use crate::modules::persona::DEFAULT_NAME;
-use crate::modules::tts;
-use crate::transport::{End, SPEECH, Spoken, Token, Transport, Wire};
+use crate::modules::{Context, Module, llm, memory, pipeline, tts};
+use crate::transport::{End, Fact, Happened, Request, SPEECH, Token, Transport, Wire};
 
-const QUESTION: &str = "Erzähl mir etwas über Vulkane in Island.";
+pub(super) const QUESTION: &str = "Erzähl mir etwas über Vulkane in Island.";
 
 fn start(profile: Profile) -> Agent {
     Agent::start(config(profile))
 }
 
-fn config(profile: Profile) -> AgentConfig {
+pub(super) fn config(profile: Profile) -> AgentConfig {
     AgentConfig {
         profile,
         model_dir: "no-such-folder".into(),
@@ -54,7 +56,7 @@ fn greeted(profile: Profile) -> Agent {
     agent
 }
 
-fn next(agent: &Agent) -> AgentEvent {
+pub(super) fn next(agent: &Agent) -> AgentEvent {
     agent.events.recv_timeout(Duration::from_secs(10)).expect("an event")
 }
 
@@ -90,7 +92,7 @@ fn replies(agent: &Agent, sentences: &[&str]) {
     );
 }
 
-fn ends(agent: &Agent) {
+pub(super) fn ends(agent: &Agent) {
     agent.stop();
     finishes(agent);
 }
@@ -171,10 +173,10 @@ fn pal_starts_after_a_failed_start() {
 }
 
 fn segment() -> CanonicalMessage {
-    audio_in::Out::Segment(speech()).to_message()
+    Input::Event(audio_in::Out::Segment(speech())).to_message()
 }
 
-fn speech() -> Segment {
+pub(super) fn speech() -> Segment {
     Segment {
         id: 1,
         start_ms: 0,
@@ -197,7 +199,7 @@ fn speech_is_transcribed_and_answered_and_a_failed_transcription_is_survived() {
         ..Profile::text(Llm::Scripted(vec!["Feuer und Eis.".into(), "Den Ätna.".into()]))
     };
     let agent = greeted(profile);
-    let speak = || agent.shared.typed_lines().as_ref().unwrap().blocking_send(segment()).unwrap();
+    let speak = || agent.shared.typed_lines().as_ref().unwrap().to.blocking_send(segment()).unwrap();
     speak();
     heard(&agent, QUESTION);
     replies(&agent, &["Feuer und Eis."]);
@@ -267,7 +269,7 @@ fn in_party_mode_only_a_line_for_pal_is_answered() {
         let agent = Agent::start(AgentConfig { party: true, ..config(profile.clone()) });
         assert!(matches!(next(&agent), AgentEvent::Ready { .. }));
         assert!(matches!(next(&agent), AgentEvent::Said(_)), "the greeting");
-        let speak = || agent.shared.typed_lines().as_ref().unwrap().blocking_send(segment()).unwrap();
+        let speak = || agent.shared.typed_lines().as_ref().unwrap().to.blocking_send(segment()).unwrap();
         speak();
         heard(&agent, "Das Essen ist gut.");
         speak();
@@ -295,7 +297,8 @@ fn a_failed_start_leaves_no_route_behind() {
 
     let cfg = config(Profile::text(Llm::Model));
     let agent = Agent::start(AgentConfig { model_dir: dir.clone(), llm_model: "broken.gguf".into(), ..cfg });
-    let event = next(&agent);
+    // Before it reads the file, llama.cpp compiles its Metal code: 27 s on CI's Mac.
+    let event = agent.events.recv_timeout(Duration::from_secs(180)).expect("an event");
     assert!(matches!(&event, AgentEvent::Failed(e) if e.starts_with("llm:")), "{event:?}");
     finishes(&agent);
     std::fs::remove_dir_all(dir).unwrap();
@@ -420,4 +423,306 @@ fn the_local_model_answers_typed_lines() {
     }
     ends(&agent);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The app as `start` runs it, with parts of the test's own in place of some that the profile names.
+fn with_parts(cfg: AgentConfig, change: impl FnOnce(&mut wiring::Parts) + Send + 'static) -> Agent {
+    let shared = Arc::new(Shared::default());
+    let (tx, events) = channel();
+    let sh = shared.clone();
+    let worker = std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let typed_lines = wiring::TypedLines::connect(rt.handle(), false).unwrap();
+        let persona = Persona::load(None, cfg.language, &cfg.user_name);
+        let (mut parts, since) = load::load(&cfg, &sh, persona, rt.handle()).unwrap();
+        change(&mut parts);
+        let ended = converse(rt.handle(), &cfg, sh, tx, typed_lines, (parts, since));
+        assert!(matches!(ended, Err(Error::Stopped) | Ok(())), "{ended:?}");
+    });
+    let agent = Agent { shared, events, worker };
+    assert!(matches!(next(&agent), AgentEvent::Ready { .. }));
+    agent
+}
+
+fn scripted(replies: &[&str]) -> AgentConfig {
+    config(Profile::text(Llm::Scripted(replies.iter().map(|r| r.to_string()).collect())))
+}
+
+/// The gate for the order of the steps: another pipeline, and nothing else changes.
+#[test]
+fn another_pipeline_leaves_the_character_out_and_only_the_prompt_changes() {
+    /// Repeats what it was asked.
+    struct Echo;
+    impl Module for Echo {
+        type In = llm::In;
+        type Out = llm::Out;
+
+        fn handle(&mut self, input: llm::In, cx: &Context<llm::Out>) -> Result<()> {
+            let llm::In::Reply { turn, messages } = input else { return cx.send(llm::Out::Prefilled) };
+            let prompt: Vec<String> = messages.into_iter().map(|m| m.content).collect();
+            cx.send(llm::Out::Token(Token::piece(&turn, 0, &prompt.join("|"))))?;
+            cx.send(llm::Out::Token(Token::last(&turn, 1, End::Complete, "")))
+        }
+    }
+    let _turn = take_turn();
+    let mut cfg = scripted(&[]);
+    cfg.profile.pipeline = Pipeline::Plain;
+    let agent = with_parts(cfg, |parts| parts.llm = Box::new(Echo));
+    let joke = "Erzähl einen Witz";
+    agent.type_line(joke);
+    let event = next(&agent);
+    assert!(matches!(&event, AgentEvent::Heard(_)), "there was no greeting to interrupt: {event:?}");
+    replies(&agent, &[joke]);
+    answers(&agent, "Hallo", &["Erzähl einen Witz|Erzähl einen Witz|Hallo"]);
+    ends(&agent);
+}
+
+/// Calls `act` with each fact.
+struct Listens<F>(F);
+
+impl<F: FnMut(Fact) -> Result<()> + Send + 'static> Module for Listens<F> {
+    type In = Fact;
+    type Out = Infallible;
+
+    fn handle(&mut self, fact: Fact, _: &Context<Infallible>) -> Result<()> {
+        (self.0)(fact)
+    }
+}
+
+/// The deployed routes; the test is the conversation, which only sends.
+fn deployed(rt: &tokio::runtime::Runtime, change: impl FnOnce(&mut wiring::Parts)) -> (wiring::Running, Transport) {
+    let cfg = scripted(&["Feuer und Eis."]);
+    let persona = Persona::load(None, cfg.language, &cfg.user_name);
+    let (mut parts, _) = load::load(&cfg, &Shared::default(), persona, rt.handle()).unwrap();
+    change(&mut parts);
+    let (to_test, transport) = channel();
+    let running = wiring::deploy(rt.handle(), parts, move |transport| {
+        to_test.send(transport).unwrap();
+        Ok(|_: CanonicalMessage, _: &HandlerContext| Ok(Handled::Ack))
+    });
+    (running.unwrap(), transport.recv().unwrap())
+}
+
+#[test]
+fn the_replies_are_the_same_with_statistics_and_with_observers_that_fail_or_hang() {
+    let _turn = take_turn();
+    for listening in 0..3 {
+        let mut cfg = scripted(&["Feuer und Eis.", "Den Ätna."]);
+        if listening == 1 {
+            cfg.profile.observers.push(Observer::Statistics);
+        }
+        let (free, hangs) = channel::<()>();
+        let agent = with_parts(cfg, move |parts| {
+            if listening == 2 {
+                let fails = Listens(|_| Err(Error::Llm("an observer's own trouble".into())));
+                let panics = Listens(|_| -> Result<()> { panic!("an observer's own panic") });
+                let hangs = Listens(move |_| {
+                    let _ = hangs.recv();
+                    Ok(())
+                });
+                parts.observers = vec![
+                    ("test_fails", Box::new(fails)),
+                    ("test_panics", Box::new(panics)),
+                    ("test_hangs", Box::new(hangs)),
+                ];
+            }
+        });
+        assert!(matches!(next(&agent), AgentEvent::Said(_)), "the greeting");
+        answers(&agent, QUESTION, &["Feuer und Eis."]);
+        answers(&agent, "Und welche Vulkane gibt es in Italien?", &["Den Ätna."]);
+        drop(free);
+        ends(&agent);
+    }
+}
+
+/// One observer hangs until its queue overflows; the other two miss nothing, and nobody waits.
+#[test]
+fn a_hanging_observer_loses_facts_and_sees_it_from_their_numbers() {
+    let _turn = take_turn();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let ((free, hangs), (to_test, seen)) = (channel::<()>(), channel());
+    let ((hearing, heard), (also_hearing, also_heard)) = (channel(), channel());
+    let (running, transport) = deployed(&rt, move |parts| {
+        let slow = Listens(move |fact: Fact| {
+            let _ = hangs.recv();
+            to_test.send(fact.number).unwrap();
+            Ok(())
+        });
+        let healthy = |to: Sender<Fact>| {
+            Box::new(Listens(move |fact| {
+                to.send(fact).unwrap();
+                Ok(())
+            }))
+        };
+        parts.observers =
+            vec![("test_slow", Box::new(slow)), ("test_one", healthy(hearing)), ("test_two", healthy(also_hearing))];
+    });
+    let wait = Duration::from_secs(10);
+    let sent = 4 * crate::transport::CAPACITY as u64;
+    for number in 1..=sent {
+        transport.tell(Happened::Ignored);
+        let fact = heard.recv_timeout(wait).unwrap();
+        assert_eq!(fact.number, number);
+        assert_eq!(also_heard.recv_timeout(wait), Ok(fact), "both learn the same");
+    }
+    drop(free);
+    let mut numbers = vec![seen.recv_timeout(wait).expect("the first fact")];
+    // Room again: what happens from now on reaches it too, after the gap.
+    while *numbers.last().unwrap() <= sent {
+        transport.tell(Happened::Ignored);
+        numbers.push(seen.recv_timeout(wait).expect("a fact"));
+    }
+    assert!(numbers.is_sorted(), "in order");
+    let gap = numbers.windows(2).any(|pair| pair[1] > pair[0] + 1);
+    assert!(gap && (numbers.len() as u64) < sent, "{} of {sent}", numbers.len());
+    drop(running);
+}
+
+#[test]
+fn stopping_waits_for_hanging_observers_together_and_the_next_run_gets_no_old_facts() {
+    let _turn = take_turn();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut free = Vec::new();
+    let (to_test, first) = channel();
+    let (running, transport) = deployed(&rt, |parts| {
+        parts.observers.push((
+            "test_healthy",
+            Box::new(Listens(move |fact: Fact| {
+                to_test.send(fact.run).unwrap();
+                Ok(())
+            })),
+        ));
+        for name in ["test_one", "test_two", "test_three"] {
+            let (tx, hangs) = channel::<()>();
+            free.push(tx);
+            parts.observers.push((
+                name,
+                Box::new(Listens(move |_| {
+                    let _ = hangs.recv();
+                    Ok(())
+                })),
+            ));
+        }
+    });
+    (0..100).for_each(|_| transport.tell(Happened::Ignored));
+    let last_run = first.recv_timeout(Duration::from_secs(10)).expect("a fact");
+    let since = Instant::now();
+    drop(running);
+    assert!(since.elapsed() < Duration::from_secs(9), "one after the other: {:?}", since.elapsed());
+    drop((free, transport));
+
+    let (to_test, seen) = channel();
+    let (_running, transport) = deployed(&rt, |parts| {
+        parts.observers = vec![(
+            "test_one",
+            Box::new(Listens(move |fact| {
+                to_test.send(fact).unwrap();
+                Ok(())
+            })),
+        )];
+    });
+    transport.tell(Happened::SpeechStarted);
+    let fact = seen.recv_timeout(Duration::from_secs(10)).expect("a fact");
+    assert_eq!((fact.number, fact.what), (1, Happened::SpeechStarted));
+    assert!(fact.run > last_run, "{} after {last_run}", fact.run);
+}
+
+/// The memory is slow: what it gives back for a cancelled request goes no further, and what is to be kept stays in order.
+#[test]
+fn a_cancelled_request_ends_at_its_next_step_and_the_history_is_kept() {
+    struct Slow(memory::History, Receiver<()>);
+    impl Module for Slow {
+        type In = memory::In;
+        type Out = memory::Out;
+
+        fn handle(&mut self, input: memory::In, cx: &Context<memory::Out>) -> Result<()> {
+            let _ = self.1.recv();
+            self.0.handle(input, cx)
+        }
+    }
+    struct Seen(Sender<pipeline::In>);
+    impl Module for Seen {
+        type In = pipeline::In;
+        type Out = pipeline::Out;
+
+        fn handle(&mut self, input: pipeline::In, cx: &Context<pipeline::Out>) -> Result<()> {
+            self.0.send(input.clone()).unwrap();
+            pipeline::Standard.handle(input, cx)
+        }
+    }
+    let _turn = take_turn();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let ((go, waits), (to_test, seen)) = (channel(), channel());
+    let (_running, transport) = deployed(&rt, move |parts| {
+        parts.memory = Box::new(Slow(memory::History::default(), waits));
+        parts.pipeline = Box::new(Seen(to_test));
+    });
+    let next = || seen.recv_timeout(Duration::from_secs(10)).expect("a step");
+    let line = || [QUESTION.to_string()];
+
+    transport.reply("turn-1", &line(), QUESTION, true).unwrap();
+    assert!(matches!(next(), pipeline::In::Request(Request::Reply { .. })));
+    transport.discard("turn-1").unwrap();
+    transport.read_ahead("turn-1", QUESTION, QUESTION).unwrap();
+    assert!(matches!(next(), pipeline::In::Request(Request::ReadAhead { .. })), "its id is not the turn's");
+    transport.remember("turn-0", "Hallo", "Na? Und du?").unwrap();
+    transport.cut("turn-0", "Na?").unwrap();
+    // Cancels the read-ahead.
+    transport.reply("turn-2", &line(), QUESTION, false).unwrap();
+    drop(go);
+    let mut history = None;
+    while history.is_none() {
+        match next() {
+            pipeline::In::FromMemory(memory::Out::Request { request, history: turns }) => {
+                assert_eq!(request.id(), Some("turn-2"), "cancelled");
+                history = Some(turns);
+            }
+            pipeline::In::FromPersona(_) => panic!("cancelled"),
+            _ => {}
+        }
+    }
+    assert_eq!(history.unwrap(), [("Hallo".to_string(), "Na?".to_string())]);
+}
+
+/// The memory hangs. Pal can be stopped all the same; typed on, the run ends by itself before a queue is full. The next
+/// run answers.
+#[test]
+fn a_stuck_step_keeps_pal_neither_from_stopping_nor_from_starting_again() {
+    struct Stuck(Sender<()>, Receiver<()>);
+    impl Module for Stuck {
+        type In = memory::In;
+        type Out = memory::Out;
+
+        fn handle(&mut self, input: memory::In, cx: &Context<memory::Out>) -> Result<()> {
+            if matches!(&input, memory::In::Request(Request::Reply { .. })) {
+                let _ = (self.0.send(()), self.1.recv());
+            }
+            memory::History::default().handle(input, cx)
+        }
+    }
+    let _turn = take_turn();
+    for stopped in [true, false] {
+        let ((free, waits), (enters, hangs)) = (channel::<()>(), channel());
+        let agent = with_parts(scripted(&[]), move |parts| parts.memory = Box::new(Stuck(enters, waits)));
+        assert!(matches!(next(&agent), AgentEvent::Said(_)), "the greeting");
+        if stopped {
+            type_line(&agent, QUESTION);
+            hangs.recv_timeout(Duration::from_secs(10)).expect("the memory hangs");
+            ends(&agent);
+        } else {
+            let since = Instant::now();
+            while !agent.is_finished() {
+                assert!(since.elapsed() < Duration::from_secs(20), "the run goes on");
+                // Refused once the run is over.
+                agent.type_line(QUESTION);
+                std::thread::yield_now();
+            }
+            let last = agent.events.try_iter().last();
+            assert!(matches!(&last, Some(AgentEvent::Failed(why)) if why.contains("stuck")), "{last:?}");
+        }
+        drop(free);
+    }
+    let agent = greeted(Profile::text(Llm::Scripted(vec!["Feuer und Eis.".into()])));
+    answers(&agent, QUESTION, &["Feuer und Eis."]);
+    ends(&agent);
 }

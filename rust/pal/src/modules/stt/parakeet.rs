@@ -4,13 +4,12 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use mq_bridge::models::Endpoint;
-use mq_bridge::{Caller, Route};
+use mq_bridge::{Caller, CanonicalMessage, Route};
 use serde::Deserialize;
 use tokio::runtime::Handle;
 
 use super::{In, Out};
 use crate::modules::{Context, Module};
-use crate::transport::messages::pcm_message;
 use crate::{Error, Result};
 
 /// The model's own route, which outlives the module: whoever stops Pal stops it.
@@ -79,4 +78,12 @@ impl Module for Parakeet {
     fn handle(&mut self, In::Transcribe { id, pcm }: In, cx: &Context<Out>) -> Result<()> {
         cx.send(Out::Transcribed { id, text: self.transcribe(&pcm)? })
     }
+}
+
+/// 16 kHz mono speech as mq-bridge-onnx's `transcribe` task reads it.
+fn pcm_message(pcm: &[f32]) -> CanonicalMessage {
+    CanonicalMessage::new(pcm.iter().flat_map(|s| s.to_le_bytes()).collect(), None)
+        .with_metadata_kv(mq_bridge_onnx::DTYPE_KEY, "float32")
+        .with_metadata_kv(mq_bridge_onnx::SHAPE_KEY, pcm.len().to_string())
+        .with_metadata_kv("audio_sample_rate", "16000")
 }

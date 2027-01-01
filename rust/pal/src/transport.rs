@@ -1,11 +1,11 @@
 //! The conversation's way to the other parts, and what travels there. Which part reads which topic: the diagram in
 //! `app/wiring.rs`.
 //!
-//! - Every reply message carries its turn id. What travels on each topic is one type in [`messages`]:
-//!   `[pal.inbox]` [`Input`], and for each module's topic its `In`.
-//! - `[pal.speech]` carries control messages and, in one order with them, tokens in the format of mq-bridge's
-//!   `stream_to`, from the server, the local model and canned replies alike; a reply's last token says how it ended.
-//! - A [`Report`] publishes to `[pal.inbox]` from inside a handler; a failed send is only logged.
+//! - Every reply message carries its turn id. What travels on each topic is one type: on `[pal.inbox]` the
+//!   conversation's `Input`, on each module's topic its `In`. What several parts share is in [`messages`].
+//! - `[pal.speech]` carries control messages and, in one order with them, tokens from the server, the local model and
+//!   canned replies alike; a reply's last token says how it ended.
+//! - A `conversation::input::Report` publishes to `[pal.inbox]` from inside a handler; a failed send is only logged.
 //!
 //! Ending a turn:
 //!
@@ -17,30 +17,37 @@
 //!
 //! A `read_ahead` has an id of its own (`read-<n>`): the next request to the model cancels it.
 
+mod facts;
 pub(crate) mod messages;
+mod wire;
 
 use std::cell::Cell;
 
 use mq_bridge::blocking_handler::CancelHandle;
+use mq_bridge::endpoints::memory::MemoryChannel;
 use mq_bridge::get_or_create_channel;
 use mq_bridge::models::{Endpoint, MemoryConfig};
 use mq_bridge::{CanonicalMessage, HandlerError, Publisher};
 use tokio::runtime::Handle;
 
-pub use messages::{
-    CORRELATION_ID, End, Input, Message, Report, Request, Role, Spoken, Token, Turns, from_pal, sent_at,
-    trace_received, turn_id,
-};
+pub use facts::{Fact, Happened, ReplyEnd};
+pub(crate) use facts::{Observers, events_of};
+pub use messages::{CORRELATION_ID, End, Message, Request, Role, Token, Turns, sent_at, trace_received, turn_id};
+pub use wire::{Key, Wire};
 
 use crate::modules::llm::{SERVER_CANCEL, SERVER_TOKENS};
-use crate::modules::{audio_in, audio_out, memory, party, persona, stt, tts};
+use crate::modules::{audio_in, audio_out, party, pipeline, stt, tts};
 use crate::{Error, Result};
 
 pub(crate) const CAPACITY: usize = 1024;
+/// So many messages on the way to a reply mean that a step is stuck. Far below [`CAPACITY`]: the pipeline and its
+/// steps send to each other, so with full queues they would wait for each other, and the conversation for them.
+const MAX_BACKLOG: usize = 256;
 /// One topic per module, and the conversation's own.
 pub(crate) const INBOX: &str = "pal.inbox";
 pub(crate) const TYPED: &str = "pal.typed";
 pub(crate) const PARTY: &str = "pal.party";
+pub(crate) const PIPELINE: &str = "pal.pipeline";
 pub(crate) const MEMORY: &str = "pal.memory";
 pub(crate) const PERSONA: &str = "pal.persona";
 pub(crate) const LLM_IN: &str = "pal.llm";
@@ -49,16 +56,13 @@ pub(crate) const STT: &str = "pal.stt";
 pub(crate) const AUDIO_IN: &str = "pal.audio_in";
 pub(crate) const AUDIO_OUT: &str = "pal.audio_out";
 
-/// An input of a module as a message of its topic.
-pub trait Wire: Sized {
-    fn to_message(&self) -> CanonicalMessage;
-    fn from_message(msg: &CanonicalMessage) -> Result<Self>;
-}
-
 /// The conversation's way into the reply routes. `app/wiring.rs` starts and stops them.
 pub struct Transport {
     rt: Handle,
     routes: Routes,
+    observers: Observers,
+    /// The queues of the pipeline and its steps.
+    steps: [MemoryChannel; 3],
     /// Read-aheads so far; the last one's id is `read-<reads>`.
     reads: Cell<u64>,
 }
@@ -69,18 +73,25 @@ impl Transport {
         rt: Handle,
         cancels: Vec<CancelHandle>,
         party: bool,
+        observers: Observers,
     ) -> mq_bridge::anyhow::Result<Self> {
         let routes = Routes {
             party: if party { Some(publisher(PARTY).await?) } else { None },
-            memory: publisher(MEMORY).await?,
-            persona: publisher(PERSONA).await?,
+            pipeline: publisher(PIPELINE).await?,
             speech: publisher(SPEECH).await?,
             stt: publisher(STT).await?,
             audio_in: publisher(AUDIO_IN).await?,
             audio_out: publisher(AUDIO_OUT).await?,
             cancels,
         };
-        Ok(Self { rt, routes, reads: Cell::new(0) })
+        let steps = [PIPELINE, MEMORY, PERSONA].map(channel);
+        Ok(Self { rt, routes, observers, steps, reads: Cell::new(0) })
+    }
+
+    /// Asked before each input, so the queues never fill up and no send of the conversation waits for room.
+    pub fn check_backlog(&self) -> Result<()> {
+        let waiting: usize = self.steps.iter().map(MemoryChannel::len).sum();
+        if waiting < MAX_BACKLOG { Ok(()) } else { Err(Error::Routes("the way to a reply is stuck".into())) }
     }
 
     /// Asks for the text of 16 kHz speech; `Input::Transcribed` with this `id` follows.
@@ -100,7 +111,7 @@ impl Transport {
         self.reads.set(self.reads.get() + 1);
         let request =
             Request::ReadAhead { id: self.read_id(), turn: turn.into(), text: text.into(), line: line.into() };
-        self.send(&self.routes.memory, memory::In::Request(request).to_message())
+        self.to_pipeline(pipeline::In::Request(request))
     }
 
     fn read_id(&self) -> String {
@@ -121,23 +132,27 @@ impl Transport {
 
     /// Says that Pal listens, as `turn`.
     pub fn greet(&self, turn: &str) -> Result<()> {
-        self.send(&self.routes.persona, persona::In::Greet { turn: turn.into() }.to_message())
+        self.to_pipeline(pipeline::In::Greet { turn: turn.into() })
     }
 
     /// Keeps the turn for the requests after it.
     pub fn remember(&self, turn: &str, line: &str, reply: &str) -> Result<()> {
-        let remember = memory::In::Remember { turn: turn.into(), line: line.into(), reply: reply.into() };
-        self.send(&self.routes.memory, remember.to_message())
+        self.to_pipeline(pipeline::In::Remember { turn: turn.into(), line: line.into(), reply: reply.into() })
     }
 
     /// Only `heard` of the turn's reply was heard.
     pub fn cut(&self, turn: &str, heard: &str) -> Result<()> {
-        self.send(&self.routes.memory, memory::In::Cut { turn: turn.into(), heard: heard.into() }.to_message())
+        self.to_pipeline(pipeline::In::Cut { turn: turn.into(), heard: heard.into() })
     }
 
     /// Tells party mode what happens, if it is on.
     pub fn party(&self, input: party::In) -> Result<()> {
         self.routes.party.as_ref().map_or(Ok(()), |party| self.send(party, input.to_message()))
+    }
+
+    /// Tells the observers what happened, without waiting for them.
+    pub fn tell(&self, what: Happened) {
+        self.observers.tell(what);
     }
 
     /// Speaks a held reply: what is ready now, the rest as it comes.
@@ -180,7 +195,11 @@ impl Transport {
 
     fn request(&self, request: Request) -> Result<()> {
         self.stop_reading();
-        self.send(&self.routes.memory, memory::In::Request(request).to_message())
+        self.to_pipeline(pipeline::In::Request(request))
+    }
+
+    fn to_pipeline(&self, input: pipeline::In) -> Result<()> {
+        self.send(&self.routes.pipeline, input.to_message())
     }
 
     fn to_speaker(&self, input: tts::In) -> Result<()> {
@@ -203,11 +222,27 @@ impl Transport {
 
 /// The topics live as long as the process: what a stopped agent left in them must not reach the next one.
 pub(crate) fn clear_topics() {
-    for topic in
-        [INBOX, TYPED, STT, PARTY, MEMORY, PERSONA, LLM_IN, SPEECH, AUDIO_IN, AUDIO_OUT, SERVER_TOKENS, SERVER_CANCEL]
-    {
-        get_or_create_channel(&MemoryConfig::new(topic, Some(CAPACITY))).drain_messages();
+    for topic in [
+        INBOX,
+        TYPED,
+        STT,
+        PARTY,
+        PIPELINE,
+        MEMORY,
+        PERSONA,
+        LLM_IN,
+        SPEECH,
+        AUDIO_IN,
+        AUDIO_OUT,
+        SERVER_TOKENS,
+        SERVER_CANCEL,
+    ] {
+        channel(topic).drain_messages();
     }
+}
+
+fn channel(topic: &str) -> MemoryChannel {
+    get_or_create_channel(&MemoryConfig::new(topic, Some(CAPACITY)))
 }
 
 /// `[pal.inbox]`: everything the conversation reacts to, as `Input`.
@@ -218,8 +253,7 @@ pub fn inbox() -> Endpoint {
 /// The deployed reply routes: where to send, and how to cancel a turn in them.
 struct Routes {
     party: Option<Publisher>,
-    memory: Publisher,
-    persona: Publisher,
+    pipeline: Publisher,
     speech: Publisher,
     stt: Publisher,
     audio_in: Publisher,

@@ -36,7 +36,7 @@ use super::Module;
 /// Any implementation, as the app chose it.
 pub type AudioIn = Box<dyn Module<In = In, Out = Out>>;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum In {
     /// Pal's voice started or stopped: speech meanwhile may interrupt it, or be its echo.
     SetVoiceActive { active: bool },

@@ -8,19 +8,20 @@
 //!   answer     asks for the reply, unless party mode took it for room talk         (answer.rs)
 //!   start      transport.reply → Phase::Replying
 //! follow       one report or event while the reply runs                            (follow.rs)
-//! done         timing, history, prefill for the next turn
+//! done         once the reply is complete and heard: timing, history, prefill for the next turn
 //! ```
 
 use std::time::{Duration, Instant};
 
 use super::answer::{Prepared, Words};
+use super::input::Input;
 use super::transcript::Then;
 use super::unfinished::{UNFINISHED_WAIT, waits_for_more};
 use super::{AgentEvent, Conversation, MAX_LAG, Phase};
 use crate::modules::audio_in::event::{Event, Segment};
 use crate::modules::party;
 use crate::think::prosody_tags::ProsodyTags;
-use crate::transport::{Input, turn_id};
+use crate::transport::{Happened, ReplyEnd, turn_id};
 
 impl Conversation {
     /// What the input asks Pal to answer, if anything. A reply to a pause is prepared but held back until the
@@ -66,7 +67,7 @@ impl Conversation {
         // Without barge-in, speech that overlaps Pal's output is ignored: it may be Pal's own voice.
         if seg.during_output && !self.cfg.barge_in {
             if !early {
-                self.send(AgentEvent::Ignored);
+                self.ignored("ignored: speech over Pal's voice without barge-in");
             }
             return None;
         }
@@ -118,13 +119,14 @@ impl Conversation {
         eprintln!("llm_pal: talk dropped after {} ms", self.lag().as_millis());
         self.carry = None;
         if !early {
-            self.send(AgentEvent::Ignored);
+            self.ignored("ignored: too late or without a break in demo mode");
         }
     }
 
     /// The transcript is there: an unfinished sentence waits for more, anything else is answered.
     pub(super) fn understood(&mut self, seg: Segment, early: bool, words: Words, t0: Instant) -> Phase {
         if !early && waits_for_more(&words.text, seg.turn_complete, self.cfg.language) {
+            self.trace("the sentence sounds unfinished, waiting");
             return Phase::Unfinished { until: words.at + UNFINISHED_WAIT, seg, words, t0 };
         }
         self.answer(seg, early, words, t0)
@@ -141,11 +143,14 @@ impl Conversation {
             self.tags = tags_before;
             return Phase::Listening;
         }
+        self.tell(Happened::ReplyStarted { turn: self.turns });
+        self.trace(if p.early { "reply to a pause asked for, held" } else { "reply asked for" });
         Phase::Replying(Turn {
             id,
             held: p.early,
             p,
             ending: None,
+            complete: false,
             t0,
             sent_at: self.now(),
             tags_before,
@@ -158,6 +163,7 @@ impl Conversation {
 
     /// The reply is through: logs its timing, keeps it in the history and warms the LLM for the next turn.
     pub(super) fn done(&mut self, t: Turn) -> Phase {
+        self.reply_ended(if t.complete { ReplyEnd::Complete } else { ReplyEnd::Stopped });
         let now = self.now();
         let ended = t.p.ended.unwrap_or(t.t0);
         let reply = t.spoken.join(" ");
@@ -215,6 +221,11 @@ impl Conversation {
         }
     }
 
+    /// Only one reply runs at a time, the last one started.
+    pub(super) fn reply_ended(&self, how: ReplyEnd) {
+        self.tell(Happened::ReplyEnded { turn: self.turns, how });
+    }
+
     /// The voice has begun with the reply of `t`.
     pub(super) fn begun(&self, t: &Turn) -> bool {
         self.heard.0 == t.id
@@ -222,7 +233,8 @@ impl Conversation {
 
     /// The turn is dropped unheard: the routes discard it and the prosody tags forget it. If it answered a pause, the
     /// model reads its line ahead up to the last word, which may change as the user goes on; the rest likely stays.
-    pub(super) fn drop_turn(&mut self, t: Turn) -> Phase {
+    pub(super) fn drop_turn(&mut self, t: Turn, how: ReplyEnd) -> Phase {
+        self.reply_ended(how);
         if let Err(e) = self.transport.discard(&t.id) {
             eprintln!("llm_pal: {e}");
         }
@@ -245,6 +257,8 @@ pub(super) struct Turn {
     /// A held reply's final segment that sounds unfinished, and when it arrived: the reply is released
     /// `UNFINISHED_WAIT` later unless the user goes on.
     pub(super) ending: Option<(Instant, Segment)>,
+    /// All of its sentences are queued.
+    pub(super) complete: bool,
     t0: Instant,
     sent_at: Instant,
     pub(super) tags_before: ProsodyTags,
