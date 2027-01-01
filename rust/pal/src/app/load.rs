@@ -5,28 +5,22 @@ use std::time::Instant;
 use tokio::runtime::Handle;
 
 use super::wiring::{self, Parts};
-use super::{AgentConfig, AudioIn, AudioOut, Llm, Observer, Pipeline, Profile, Shared, Stt, Tts, Typed};
+use super::{AgentConfig, AudioIn, AudioOut, Llm, Profile, Shared, Stt, Tts};
 use crate::audio_device::Playback;
 use crate::downloader;
-use crate::modules;
 use crate::modules::audio_in::{self, Microphone, Nothing};
 use crate::modules::audio_out::{self, Capture, Speaker};
 use crate::modules::llm::{self, Brain, Model, Server};
-use crate::modules::memory::History;
-use crate::modules::normalize_spaces::NormalizeSpaces;
-use crate::modules::party::Party;
 use crate::modules::persona::Persona;
-use crate::modules::pipeline::{self, Plain, Standard};
-use crate::modules::statistics::Statistics;
 use crate::modules::stt::{self, Parakeet};
 use crate::modules::tts::{self, Speech, Voice};
 use crate::{Error, Result};
 
 /// Downloads what is missing, then loads speech recognition, voice and LLM side by side; the first transcription
 /// is slow, so it runs here too, and the local LLM reads the persona's context. Returns when all are ready.
-pub(super) fn load(cfg: &AgentConfig, shared: &Shared, persona: Persona, rt: &Handle) -> Result<(Parts, Instant)> {
+pub(super) fn load(cfg: &AgentConfig, shared: &Shared, persona: &Persona, rt: &Handle) -> Result<(Parts, Instant)> {
     cfg.profile.check()?;
-    let Profile { typed, audio_in, stt, pipeline, llm, tts, audio_out, observers } = &cfg.profile;
+    let Profile { audio_in, stt, llm, tts, audio_out } = &cfg.profile;
     let hears = matches!(audio_in, AudioIn::Microphone);
     let plays = matches!(audio_out, AudioOut::Speaker);
     let transcribes = matches!(stt, Stt::Parakeet);
@@ -123,32 +117,7 @@ pub(super) fn load(cfg: &AgentConfig, shared: &Shared, persona: Persona, rt: &Ha
         None => Box::new(Capture::default()),
     };
     let tts = Box::new(Speech::new(voice.clone(), cfg.language));
-    let normalize_spaces = matches!(typed, Typed::NormalizeSpaces).then_some(NormalizeSpaces);
-    let party =
-        cfg.party.then(|| Party::new([persona.call_words(), persona.joke_words()].concat(), persona.silence_prompt()));
-    let pipeline: pipeline::Pipeline = match pipeline {
-        Pipeline::Standard => Box::new(Standard),
-        Pipeline::Plain => Box::new(Plain),
-    };
-    let memory = Box::new(History::default());
-    let observers = observers.iter().map(|observer| match observer {
-        Observer::Statistics => ("statistics", Box::new(Statistics::default()) as modules::Observer),
-    });
-    let parts = Parts {
-        normalize_spaces,
-        audio_in,
-        stt,
-        party,
-        pipeline,
-        memory,
-        persona,
-        llm,
-        model: model_thread,
-        tts,
-        voice,
-        audio_out,
-        observers: observers.collect(),
-    };
+    let parts = Parts { audio_in, stt, llm, model: model_thread, tts, voice, audio_out };
     Ok((parts, t0))
 }
 

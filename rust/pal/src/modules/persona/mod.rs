@@ -1,4 +1,5 @@
-//! Who Pal is. It answers a request with a fixed reply, or with the prompt: the character, the history and the line.
+//! Who Pal is. It answers a line with a fixed reply, or with the prompt: the character, the history and the line. The
+//! conversation calls it directly, as it never waits; a lookup that does belongs on a route of its own.
 //!
 //! ```text
 //! replies.rs       jokes, quips and the pool; else the prompt: system prompt, sample turns, history, line
@@ -13,73 +14,37 @@ pub mod placeholders;
 mod replies;
 #[cfg(test)]
 mod tests;
-mod wire;
 
 pub use character::DEFAULT_NAME;
 pub use replies::Persona;
 
-use super::{Context, Module};
-use crate::Result;
-use crate::transport::{End, Message, Request, Token, Turns};
+use crate::transport::{Message, Turns};
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum In {
-    /// A request with the turns before it.
-    Request { request: Request, history: Turns },
-    /// Say that Pal listens, as this turn.
-    Greet { turn: String },
+#[derive(Debug, PartialEq)]
+pub enum Answer {
+    Fixed(String),
+    /// What the model should answer.
+    Prompt(Vec<Message>),
 }
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum Out {
-    /// A fixed reply, in the format of the model's.
-    Token(Token),
-    /// What the model should read.
-    Prefill {
-        messages: Vec<Message>,
-    },
-    /// `mark`: up to this byte the last message will likely stay as it is.
-    ReadAhead {
-        id: String,
-        messages: Vec<Message>,
-        mark: usize,
-    },
-    Reply {
-        turn: String,
-        messages: Vec<Message>,
-    },
-}
-
-impl Module for Persona {
-    type In = In;
-    type Out = Out;
-
-    fn handle(&mut self, input: In, cx: &Context<Out>) -> Result<()> {
-        let (request, history) = match input {
-            In::Request { request, history } => (request, history),
-            In::Greet { turn } => return say(&turn, &self.greeting(), cx),
-        };
-        match request {
-            Request::Prefill => cx.send(Out::Prefill { messages: self.context(&history) }),
-            Request::Reply { turn, said, line } => {
-                if let Some(reply) = self.fixed_reply(&turn, &history, &said) {
-                    return say(&turn, &reply, cx);
-                }
-                let prompt = enrich::prompt_line(&said.join(" "), &line, self.language());
-                cx.send(Out::Reply { turn, messages: self.messages(&history, &prompt) })
-            }
-            // The model wasn't asked for that turn, so it likely won't be for the rest of the line either.
-            Request::ReadAhead { turn, .. } if self.was_fixed(&turn) => Ok(()),
-            Request::ReadAhead { id, text, line, .. } => {
-                let prompt = enrich::prompt_line(&text, &line, self.language());
-                let mark = prompt.len() - line.len() + text.trim_end().rfind(' ').unwrap_or(0);
-                cx.send(Out::ReadAhead { id, messages: self.messages(&history, &prompt), mark })
-            }
+impl Persona {
+    /// Answers `line`. `said` are its words without tags, or the lines of the room's talk.
+    pub fn answer(&mut self, turn: &str, history: &Turns, said: &[String], line: &str) -> Answer {
+        if let Some(reply) = self.fixed_reply(turn, history, said) {
+            return Answer::Fixed(reply);
         }
+        let prompt = enrich::prompt_line(&said.join(" "), line, self.language());
+        Answer::Prompt(self.messages(history, &prompt))
     }
-}
 
-fn say(turn: &str, text: &str, cx: &Context<Out>) -> Result<()> {
-    cx.send(Out::Token(Token::piece(turn, 0, text)))?;
-    cx.send(Out::Token(Token::last(turn, 1, End::Complete, "")))
+    /// What the model can read while the user goes on with the line of the dropped `turn`, and up to which byte the last
+    /// message will likely stay as it is. Nothing if that turn got a fixed reply: the rest of the line likely will too.
+    pub fn read_ahead(&self, turn: &str, history: &Turns, text: &str, line: &str) -> Option<(Vec<Message>, usize)> {
+        if self.was_fixed(turn) {
+            return None;
+        }
+        let prompt = enrich::prompt_line(text, line, self.language());
+        let mark = prompt.len() - line.len() + text.trim_end().rfind(' ').unwrap_or(0);
+        Some((self.messages(history, &prompt), mark))
+    }
 }

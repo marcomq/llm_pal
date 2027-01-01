@@ -1,26 +1,24 @@
-//! The modules, one folder each. A module has one input type, one output type and one handler; it knows neither
-//! its neighbours nor mq-bridge. `mod.rs` holds its messages, `wire.rs` their form on the topic, one file each
-//! implementation, `tests.rs` what it must do. To add one, copy `template/`, whose doc lists the steps.
+//! The modules, one folder each; none knows its neighbours or how it is connected. There are two kinds:
+//!
+//! - **With a route**, as they wait for a device, a model or a server: `audio_in`, `stt`, `llm`, `tts`, `audio_out`. They
+//!   implement [`Module`]: one input type, one output type and one handler. `mod.rs` holds the messages, `wire.rs` their
+//!   form on the topic, one file each implementation, `tests.rs` what it must do. To add one, copy `template/`.
+//! - **Called directly** by the conversation, as they only compute: `memory`, `persona`, `party`. Plain methods.
 
 pub mod audio_in;
 pub mod audio_out;
 pub mod llm;
 pub mod memory;
-pub mod normalize_spaces;
 pub mod party;
 pub mod persona;
-pub mod pipeline;
-pub mod statistics;
 pub mod stt;
 #[cfg(test)]
 mod template;
 pub mod tts;
 
-use std::convert::Infallible;
 use std::time::Instant;
 
 use crate::Result;
-use crate::transport::Fact;
 
 pub trait Module: Send + 'static {
     type In;
@@ -47,9 +45,6 @@ impl<In: 'static, Out: 'static> Module for Box<dyn Module<In = In, Out = Out>> {
         (**self).tick(cx)
     }
 }
-
-/// A module that only listens in: it learns what happened and has nothing to say.
-pub type Observer = Box<dyn Module<In = Fact, Out = Infallible>>;
 
 /// All a module sees of the world while it handles an input.
 pub struct Context<'a, Out> {

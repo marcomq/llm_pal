@@ -20,8 +20,10 @@ or built-in voice whose files aren't on the device yet needs internet access onc
 ## Architecture
 
 Pal is also a worked example of a modular, event-driven app in Rust. Everything runs in one process, built from small
-modules that don't know each other. Each has **one input type, one output type and one handler**.
-[mq-bridge](https://crates.io/crates/mq-bridge) carries the messages between them, over in-memory queues.
+modules that don't know each other. What waits for
+a device, a model or a server runs on its own thread and has **one input type, one output type and one handler**;
+[mq-bridge](https://crates.io/crates/mq-bridge) carries the messages between them, over in-memory queues. What only
+computes (`memory`, `persona`, `party`) is called directly.
 
 The way of a reply:
 
@@ -30,16 +32,12 @@ flowchart LR
   UI[Godot or another host] -->|typed line| C[conversation]
   AI[audio_in] -->|speech events| C
   C <-->|sound, text| STT[stt]
-  C -->|request| PL[pipeline]
-  PL <-->|1. last turns| M[memory]
-  PL <-->|2. character| P[persona]
-  PL -->|3. prompt| L[llm]
-  PL -->|or a fixed reply| T[tts]
+  C -->|prompt| L[llm]
+  C -->|or a fixed reply| T[tts]
   L -->|tokens| T
   T -->|sound| AO[audio_out]
   AO -->|sentence started, ended| C
   C -->|what to show| UI
-  C -.->|what happened| O[observers]
 ```
 
 | Part | Job | Made with |
@@ -48,13 +46,11 @@ flowchart LR
 | `audio_in` | Microphone → speech events: echo cancellation, speech detection, end of turn, prosody | Silero VAD, Smart Turn |
 | `stt` | Speech → text | Parakeet TDT through mq-bridge-onnx |
 | `party` | Optional: is a line in a full room meant for Pal? | |
-| `pipeline` | The steps to a reply, in order | |
-| `memory` | Adds the last turns to a request | |
+| `memory` | Keeps the last turns | |
 | `persona` | Answers with a fixed reply, or adds the character for the model | |
 | `llm` | Prompt → tokens | Gemma, Granite and others through llama.cpp, or a server |
 | `tts` | Tokens → sentences → sound | Kyutai Pocket TTS, optionally Fish Audio |
 | `audio_out` | Plays the sound and reports what is really heard | |
-| observers | Listen in without a say, such as `statistics`; off in the app | |
 
 What this gives:
 
@@ -62,9 +58,9 @@ What this gives:
   every queue. The compiler finds a message without a receiver.
 - **One place that decides.** Modules do their work and report. Only the conversation starts, holds, interrupts and
   ends replies, so you can cut in, go on after a pause or just say "mhm".
-- **One place for the steps.** What happens between a request and its reply is one `match` in
-  [`modules/pipeline/`](rust/pal/src/modules/pipeline/mod.rs). A new step leaves the conversation as it is.
-- **Listening in is free.** Observers learn what happened, and can neither change nor hold up a reply.
+- **One place for the steps.** What happens between a line and its reply is one short function in
+  [`conversation/ask.rs`](rust/pal/src/conversation/ask.rs).
+- **Queues only where they help.** A module gets a thread and a queue if it has to wait, otherwise a method call.
 - **Parts can be swapped.** A profile picks the implementations: microphone or none, local model or scripted
   replies, loudspeaker or capture. Godot is optional, too.
 - **Tests without models or sound card.** They run from the microphone's events to the samples the device would play.

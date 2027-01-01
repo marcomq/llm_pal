@@ -28,20 +28,12 @@ Paths without a folder in front are relative to `rust/pal/src`. No automated tes
 2. Nothing of an ended turn is shown.
 3. A held reply is not released while the user speaks.
 4. The history holds no more of an interrupted reply than was heard.
-5. An observer learns of each reply once that it started and once how it ended, without a gap in the numbers.
 
 At the end, the conversation must come to rest and answer the next line exactly once. A failure is shrunk to a few steps and kept in `rust/pal/proptest-regressions/`, which belongs in git.
 
-## Pipeline and observers
+## Stuck modules
 
-| Question | Test in `app/tests.rs` |
-|---|---|
-| Can the steps be changed alone? | `another_pipeline_leaves_the_character_out_and_only_the_prompt_changes` |
-| Does a cancel reach a request on every hop, and is the history kept? | `a_cancelled_request_ends_at_its_next_step_and_the_history_is_kept` |
-| Can Pal be stopped and started again while a step hangs? | `a_stuck_step_keeps_pal_neither_from_stopping_nor_from_starting_again` |
-| Can an observer change a reply? | `the_replies_are_the_same_with_statistics_and_with_observers_that_fail_or_hang` |
-| What if one is too slow? | `a_hanging_observer_loses_facts_and_sees_it_from_their_numbers` |
-| Does one hold up the end, or get old facts? | `stopping_waits_for_hanging_observers_together_and_the_next_run_gets_no_old_facts` |
+`a_stuck_model_keeps_pal_neither_from_stopping_nor_from_starting_again` in `app/tests.rs` lets the model hang: Pal can still be stopped, and the next run answers.
 
 What the routes cost: `the_routes_add_little_to_the_first_answer` in `conversation/perf.rs`.
 

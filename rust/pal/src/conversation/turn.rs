@@ -19,17 +19,17 @@ use super::transcript::Then;
 use super::unfinished::{UNFINISHED_WAIT, waits_for_more};
 use super::{AgentEvent, Conversation, MAX_LAG, Phase};
 use crate::modules::audio_in::event::{Event, Segment};
-use crate::modules::party;
 use crate::think::prosody_tags::ProsodyTags;
-use crate::transport::{Happened, ReplyEnd, turn_id};
+use crate::transport::turn_id;
 
 impl Conversation {
     /// What the input asks Pal to answer, if anything. A reply to a pause is prepared but held back until the
     /// segment really ends.
     pub(super) fn cue(&mut self, input: Input) -> Option<Cue> {
         let (mut seg, early) = match input {
-            // Someone may have begun to speak since; then party mode reports the next silence.
-            Input::Quiet { talk, prompt } if !self.speaking() && !self.hearing => {
+            Input::Tick => {
+                let now = self.now();
+                let (talk, prompt) = self.party.as_mut()?.remark(now)?;
                 return Some(Cue::Silence { talk, prompt });
             }
             Input::Event(Event::SpeechStart { .. }) => {
@@ -47,12 +47,9 @@ impl Conversation {
             }
             Input::Event(Event::Pause(seg)) => (seg, true),
             Input::Event(Event::Segment(seg)) => (seg, false),
-            Input::Tick
-            | Input::Event(Event::Resume | Event::Hearing(_) | Event::Opened { .. } | Event::Live | Event::Lost)
+            Input::Event(Event::Resume | Event::Hearing(_) | Event::Opened { .. } | Event::Live | Event::Lost)
             | Input::Spoken(_)
             | Input::Transcribed { .. }
-            | Input::Overheard { .. }
-            | Input::Quiet { .. }
             | Input::Typed(_) => {
                 return None;
             }
@@ -105,8 +102,10 @@ impl Conversation {
     }
 
     /// Tells party mode, also if the news waited for a transcript.
-    pub(super) fn speech_started(&self) {
-        self.tell_party(party::In::SpeechStarted { ms_ago: self.lag().as_millis() as u64 });
+    pub(super) fn speech_started(&mut self) {
+        if let Some(party) = &mut self.party {
+            party.speech(self.sent_at);
+        }
     }
 
     /// Demo mode: the input waited, or its transcription took, longer than `MAX_LAG`.
@@ -137,13 +136,14 @@ impl Conversation {
         self.turns += 1;
         let id = turn_id(self.turns);
         self.last_reply = None;
-        self.tell_party(party::In::Answered);
-        if let Err(e) = self.transport.reply(&id, &p.said, &p.line, p.early) {
+        if let Some(party) = &mut self.party {
+            party.forget();
+        }
+        if let Err(e) = self.ask(&id, &p.said, &p.line, p.early) {
             eprintln!("llm_pal: {e}");
             self.tags = tags_before;
             return Phase::Listening;
         }
-        self.tell(Happened::ReplyStarted { turn: self.turns });
         self.trace(if p.early { "reply to a pause asked for, held" } else { "reply asked for" });
         Phase::Replying(Turn {
             id,
@@ -163,17 +163,14 @@ impl Conversation {
 
     /// The reply is through: logs its timing, keeps it in the history and warms the LLM for the next turn.
     pub(super) fn done(&mut self, t: Turn) -> Phase {
-        self.reply_ended(if t.complete { ReplyEnd::Complete } else { ReplyEnd::Stopped });
         let now = self.now();
         let ended = t.p.ended.unwrap_or(t.t0);
         let reply = t.spoken.join(" ");
-        if let Err(e) = self.transport.remember(&t.id, &t.p.line, &reply) {
-            eprintln!("llm_pal: {e}");
+        self.memory.remember(&t.id, &t.p.line, &reply);
+        let speaking = self.speaking();
+        if let Some(party) = &mut self.party {
+            party.replied(reply.trim_end().ends_with('?'), speaking, now);
         }
-        self.tell_party(party::In::Replied {
-            question: reply.trim_end().ends_with('?'),
-            voice_active: self.speaking(),
-        });
         let timing = Timing {
             turn: t.id,
             ended,
@@ -194,7 +191,7 @@ impl Conversation {
             None => self.timing = Some(timing),
         }
         self.last_reply = Some(t.spoken);
-        if let Err(e) = self.transport.prefill() {
+        if let Err(e) = self.prefill() {
             eprintln!("llm_pal: {e}");
         }
         Phase::Listening
@@ -221,11 +218,6 @@ impl Conversation {
         }
     }
 
-    /// Only one reply runs at a time, the last one started.
-    pub(super) fn reply_ended(&self, how: ReplyEnd) {
-        self.tell(Happened::ReplyEnded { turn: self.turns, how });
-    }
-
     /// The voice has begun with the reply of `t`.
     pub(super) fn begun(&self, t: &Turn) -> bool {
         self.heard.0 == t.id
@@ -233,13 +225,12 @@ impl Conversation {
 
     /// The turn is dropped unheard: the routes discard it and the prosody tags forget it. If it answered a pause, the
     /// model reads its line ahead up to the last word, which may change as the user goes on; the rest likely stays.
-    pub(super) fn drop_turn(&mut self, t: Turn, how: ReplyEnd) -> Phase {
-        self.reply_ended(how);
+    pub(super) fn drop_turn(&mut self, t: Turn) -> Phase {
         if let Err(e) = self.transport.discard(&t.id) {
             eprintln!("llm_pal: {e}");
         }
         if t.p.early
-            && let Err(e) = self.transport.read_ahead(&t.id, &t.p.text(), &t.p.line)
+            && let Err(e) = self.read_ahead(&t.id, &t.p.text(), &t.p.line)
         {
             eprintln!("llm_pal: {e}");
         }

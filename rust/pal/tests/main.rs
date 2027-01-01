@@ -338,9 +338,7 @@ mod reply {
     use pal::modules::audio_in::Nothing;
     use pal::modules::audio_out::Capture;
     use pal::modules::llm::{Brain, Model};
-    use pal::modules::memory::History;
-    use pal::modules::persona::{DEFAULT_NAME, Persona};
-    use pal::modules::pipeline::Standard;
+    use pal::modules::persona::{Answer, DEFAULT_NAME, Persona};
     use pal::modules::stt::Scripted;
     use pal::modules::tts::{self, Speech, Voice};
     use pal::think::language::Language;
@@ -353,15 +351,14 @@ mod reply {
 
     /// Pal with a silent microphone and no STT; the reports that reach `[pal.inbox]` come out in place of the
     /// conversation, which is the test itself, with the `Transport`.
-    fn deploy(rt: &tokio::runtime::Runtime, voice: &Voice, persona: Persona) -> (Running, Transport, Receiver<Spoken>) {
+    fn deploy(
+        rt: &tokio::runtime::Runtime,
+        voice: &Voice,
+        persona: &Persona,
+    ) -> (Running, Transport, Receiver<Spoken>) {
         let granite = models().join("granite-3.3-2b-instruct-Q4_K_M.gguf");
         let (model, thread) = Model::start(&granite, persona.fixed_messages()).unwrap();
         let parts = Parts {
-            normalize_spaces: None,
-            party: None,
-            pipeline: Box::new(Standard),
-            memory: Box::new(History::default()),
-            persona,
             audio_in: Box::new(Nothing::default()),
             stt: Box::new(Scripted::default()),
             llm: Box::new(Brain::new(Some(model), None)),
@@ -369,7 +366,6 @@ mod reply {
             tts: Box::new(Speech::new(voice.clone(), LANG)),
             voice: voice.clone(),
             audio_out: Box::new(Capture::default()),
-            observers: Vec::new(),
         };
         let (transport_tx, transport) = channel();
         let (tx, rx) = channel();
@@ -383,7 +379,6 @@ mod reply {
                     Ok(Input::Event(Event::Opened { .. } | Event::Live)) => {}
                     Ok(Input::Event(e)) => panic!("no microphone, but {e:?}"),
                     Ok(Input::Transcribed { .. }) => panic!("nothing to transcribe"),
-                    Ok(Input::Overheard { .. } | Input::Quiet { .. }) => panic!("no party"),
                     Ok(Input::Typed(line)) => panic!("nothing typed, but {line}"),
                     Err(e) => panic!("{e}"),
                 }
@@ -421,13 +416,20 @@ mod reply {
     fn reply_routes_handle_every_kind_of_turn() {
         let _llama = llama_turn();
         tts::use_local_files(&models());
-        let persona = Persona::kitt(LANG, DEFAULT_NAME);
+        let mut persona = Persona::kitt(LANG, DEFAULT_NAME);
         let rt = tokio::runtime::Runtime::new().unwrap();
         let speaker = Voice::pocket("juergen", LANG, None, wiring::from_tts(rt.handle()).unwrap()).unwrap();
-        let (running, t, inbox) = deploy(&rt, &speaker, persona);
-        let reply = |turn: &str, q: &str, held| t.reply(turn, &[q.to_string()], q, held).unwrap();
-
-        t.prefill().unwrap();
+        let (running, t, inbox) = deploy(&rt, &speaker, &persona);
+        t.prefill(persona.context(&Vec::new())).unwrap();
+        let mut reply = |turn: &str, q: &str, held| {
+            if held {
+                t.hold(turn).unwrap();
+            }
+            match persona.answer(turn, &Vec::new(), &[q.to_string()], q) {
+                Answer::Fixed(text) => t.say(turn, &text).unwrap(),
+                Answer::Prompt(messages) => t.reply(turn, messages).unwrap(),
+            }
+        };
         assert!(matches!(spoken(&inbox, LONG), Some(Spoken::Prefilled)));
 
         let t0 = Instant::now();

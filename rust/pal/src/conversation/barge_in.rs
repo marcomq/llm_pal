@@ -6,7 +6,7 @@ use std::time::Duration;
 use super::{AgentEvent, Conversation, TRACE};
 use crate::modules::audio_in::event::Segment;
 use crate::think::language::{Language, tokens};
-use crate::transport::{Happened, turn_id};
+use crate::transport::turn_id;
 
 /// Quiet after a barge-in with no words heard, after which Pal's paused voice goes on. Longer than the segmenter's
 /// `end_silence_ms`, so a segment of real speech arrives first.
@@ -86,13 +86,8 @@ impl Conversation {
         let heard = if self.heard.0 == turn { self.heard.1.min(said.len()) } else { 0 };
         tracing::debug!(target: TRACE, turn = self.turns, heard, of = said.len(), "interrupted");
         self.interrupt(&turn);
-        if heard < said.len()
-            && let Err(e) = self.transport.cut(&turn, &said[..heard].join(" "))
-        {
-            eprintln!("llm_pal: {e}");
-        }
-        if self.heard.0 == turn {
-            self.tell(Happened::Interrupted { turn: self.turns });
+        if heard < said.len() {
+            self.memory.cut(&turn, &said[..heard].join(" "));
         }
         if !unsaid {
             self.send(AgentEvent::Interrupted);

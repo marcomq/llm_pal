@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 use super::turn::Turn;
 use super::{Conversation, Phase};
 use crate::modules::audio_in::event::{Event, Segment};
-use crate::transport::Happened;
 use crate::{Error, Result};
 
 /// A transcript takes well under 1 s; after this long, speech recognition is stuck.
@@ -77,10 +76,14 @@ impl Conversation {
     }
 
     /// The transcript `id` arrived; one that isn't awaited is ignored.
-    pub(super) fn transcript(&mut self, id: u64, text: std::result::Result<String, String>, for_pal: bool) {
+    pub(super) fn transcript(&mut self, id: u64, text: std::result::Result<String, String>) {
         match std::mem::replace(&mut self.phase, Phase::Listening) {
             Phase::Transcribing(speech) if speech.id == id => {
-                self.tell(Happened::TranscriptReady { transcript: id });
+                let now = self.now();
+                let for_pal = match (&mut self.party, &text) {
+                    (Some(party), Ok(text)) => party.heard(text, now),
+                    _ => true,
+                };
                 self.sent_at = speech.sent_at;
                 let phase = self.transcribed(speech.then, text, for_pal);
                 self.enter(phase);

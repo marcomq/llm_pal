@@ -12,7 +12,6 @@ use super::turn::{Cue, Turn};
 use super::unfinished::{UNFINISHED_WAIT, waits_for_more};
 use super::{AgentEvent, Conversation, Phase};
 use crate::modules::audio_in::event::{Event, Segment};
-use crate::transport::ReplyEnd;
 
 impl Conversation {
     pub(super) fn follow(&mut self, mut t: Turn, input: Input) -> Phase {
@@ -20,7 +19,7 @@ impl Conversation {
         if let Some((arrived, end)) = t.ending.take_if(|(at, _)| now.duration_since(*at) >= UNFINISHED_WAIT)
             && !self.release(&mut t, arrived, &end)
         {
-            return self.drop_turn(t, ReplyEnd::Failed);
+            return self.drop_turn(t);
         }
         match input {
             Input::Tick => self.resume_if_quiet(),
@@ -39,31 +38,27 @@ impl Conversation {
                 eprintln!("llm_pal: {error}");
                 self.trace("reply failed");
                 self.send(AgentEvent::ReplyFailed(error));
-                return self.drop_turn(t, ReplyEnd::Failed);
+                return self.drop_turn(t);
             }
-            Input::Spoken(_)
-            | Input::Transcribed { .. }
-            | Input::Overheard { .. }
-            | Input::Quiet { .. }
-            | Input::Typed(_) => {}
+            Input::Spoken(_) | Input::Transcribed { .. } | Input::Typed(_) => {}
             // The user goes on after an unfinished sentence: the held reply was too early.
             Input::Event(event @ Event::SpeechStart { .. }) if t.ending.is_some() => {
                 let (_, end) = t.ending.take().expect("the guard checked it");
                 self.carry = Some([self.carry.take().unwrap_or_default(), end.pcm].concat());
                 self.trace("held reply dropped: the user goes on");
-                self.drop_turn(t, ReplyEnd::Dropped);
+                self.drop_turn(t);
                 return self.listening(Input::Event(event));
             }
             Input::Event(Event::Resume) if t.held && t.ending.is_none() => {
                 self.trace("held reply dropped: the user goes on");
-                return self.drop_turn(t, ReplyEnd::Dropped);
+                return self.drop_turn(t);
             }
             Input::Event(Event::Segment(end)) if t.held && t.ending.is_none() => {
                 if waits_for_more(&t.p.text(), end.turn_complete, self.cfg.language) {
                     self.trace("the sentence sounds unfinished, waiting");
                     t.ending = Some((now, end));
                 } else if !self.release(&mut t, now, &end) {
-                    return self.drop_turn(t, ReplyEnd::Failed);
+                    return self.drop_turn(t);
                 }
             }
             Input::Event(_) if t.held => {}
@@ -121,7 +116,6 @@ impl Conversation {
             return Phase::Replying(t);
         }
         self.trace("unheard reply dropped: the user added words");
-        self.reply_ended(ReplyEnd::Dropped);
         self.interrupt(&t.id);
         self.barge = None;
         self.tags = t.tags_before;

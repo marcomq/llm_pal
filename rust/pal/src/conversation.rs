@@ -13,10 +13,11 @@
 //!                Done                       Listening
 //! ```
 //!
-//! Alongside: `barge_in.rs` (speech while Pal speaks).
+//! Alongside: `barge_in.rs` (speech while Pal speaks), `ask.rs` (the steps to a reply).
 //! See AGENTS.md for each step.
 
 mod answer;
+mod ask;
 mod barge_in;
 mod follow;
 pub mod input;
@@ -38,11 +39,12 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use crate::modules::audio_in::event::{Event, Segment};
-use crate::modules::party;
+use crate::modules::memory::History;
+use crate::modules::party::Party;
+use crate::modules::persona::Persona;
 use crate::think::language::Language;
 use crate::think::prosody_tags::ProsodyTags;
-use crate::transport::messages::turn_number;
-use crate::transport::{Happened, Transport};
+use crate::transport::Transport;
 use crate::{Error, Result};
 use answer::Words;
 use input::{Input, Spoken};
@@ -58,11 +60,12 @@ impl Conversation {
         }
         self.transport.check_backlog()?;
         match &input {
-            Input::Event(Event::SpeechStart { .. }) => self.tell(Happened::SpeechStarted),
             Input::Event(Event::Hearing(hearing)) => {
                 self.hearing = *hearing;
                 self.shared.hearing.store(*hearing, Ordering::Relaxed);
-                self.tell_party(party::In::Hearing { active: *hearing });
+                if let Some(party) = &mut self.party {
+                    party.hearing(*hearing);
+                }
                 return Ok(());
             }
             Input::Event(Event::Opened { device }) => {
@@ -81,10 +84,9 @@ impl Conversation {
             return self.step(input);
         }
         match input {
-            Input::Transcribed { id, text } => self.transcript(id, text, true),
-            Input::Overheard { id, text } => self.transcript(id, Ok(text), false),
-            // The next tick comes in 20 ms; party mode reports the silence again if there is still one.
-            Input::Tick | Input::Quiet { .. } => {}
+            Input::Transcribed { id, text } => self.transcript(id, text),
+            // The next one comes in 20 ms.
+            Input::Tick => {}
             input => self.waiting.push_back((input, self.sent_at)),
         }
         while !matches!(self.phase, Phase::Transcribing(_))
@@ -107,10 +109,7 @@ impl Conversation {
                 }
             }
             // The text is still there to read, so the turn goes on.
-            Input::Spoken(Spoken::Unvoiced { turn, sentence, error }) if self.voice.contains(sentence) => {
-                if let Some(turn) = turn_number(turn) {
-                    self.tell(Happened::VoiceFailed { turn });
-                }
+            Input::Spoken(Spoken::Unvoiced { sentence, error, .. }) if self.voice.contains(sentence) => {
                 self.send(AgentEvent::ReplyFailed(error.clone()));
             }
             // No `Phase::Replying` follows the greeting, so its reports are passed on here.
@@ -191,14 +190,6 @@ impl Conversation {
         Phase::Listening
     }
 
-    /// Says that Pal listens, as turn 0, outside the history: words after a barge-in stop it like a reply.
-    fn greet(&mut self) {
-        match self.transport.greet(GREETING_TURN) {
-            Ok(()) => self.greeting = true,
-            Err(e) => eprintln!("llm_pal: {e}"),
-        }
-    }
-
     /// No turn runs: an input that asks for an answer starts one.
     fn listening(&mut self, input: Input) -> Phase {
         if matches!(input, Input::Tick) {
@@ -233,6 +224,10 @@ pub(crate) struct Conversation {
     shared: Arc<Shared>,
     events: Sender<AgentEvent>,
     transport: Transport,
+    memory: History,
+    persona: Persona,
+    /// Only in party mode.
+    party: Option<Party>,
     /// What `audio_in` reported last: whether the user speaks, whether the microphone delivers sound, and its name.
     hearing: bool,
     live: bool,
@@ -274,6 +269,8 @@ impl Conversation {
         shared: Arc<Shared>,
         events: Sender<AgentEvent>,
         transport: Transport,
+        persona: Persona,
+        party: Option<Party>,
         loading_since: Instant,
     ) -> Self {
         Self {
@@ -282,6 +279,9 @@ impl Conversation {
             shared,
             events,
             transport,
+            memory: History::default(),
+            persona,
+            party,
             hearing: false,
             live: false,
             device: String::new(),
@@ -326,7 +326,10 @@ impl Conversation {
                 Ok(()) => self.voice_told = active,
                 Err(e) => eprintln!("llm_pal: {e}"),
             }
-            self.tell_party(party::In::Voice { active });
+            let now = self.now();
+            if let Some(party) = &mut self.party {
+                party.voice(active, now);
+            }
         }
         if self.speaking() {
             return;
@@ -334,12 +337,6 @@ impl Conversation {
         self.greeting = false;
         if let Some(t) = self.timing.take() {
             t.finish(None, &|e| self.send(e));
-        }
-    }
-
-    fn tell_party(&self, input: party::In) {
-        if let Err(e) = self.transport.party(input) {
-            eprintln!("llm_pal: {e}");
         }
     }
 
@@ -378,11 +375,6 @@ impl Conversation {
         let _ = self.events.send(event);
     }
 
-    /// Tells the observers.
-    fn tell(&self, what: Happened) {
-        self.transport.tell(what);
-    }
-
     /// The conversation trace: what was decided and why, never what was said. Off unless the log filter has
     /// `pal::trace=debug`. Speech that has no turn yet counts to the last one.
     fn trace(&self, decided: &'static str) {
@@ -392,7 +384,6 @@ impl Conversation {
     /// Speech Pal doesn't answer.
     fn ignored(&self, why: &'static str) {
         self.trace(why);
-        self.tell(Happened::Ignored);
         self.send(AgentEvent::Ignored);
     }
 }

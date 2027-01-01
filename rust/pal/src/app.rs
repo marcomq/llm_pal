@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use mq_bridge::blocking_handler::HandlerContext;
-use mq_bridge::{CanonicalMessage, Handled, Route};
+use mq_bridge::{CanonicalMessage, Handled, Publisher, Route};
 use tokio::runtime::Handle;
 
 use crate::audio_device::PlaybackState;
@@ -27,16 +27,16 @@ use crate::conversation::input::{Input, from_pal};
 use crate::conversation::{self, AgentEvent, Conversation, State};
 use crate::downloader;
 use crate::modules::llm::remote_llm::RemoteConfig;
+use crate::modules::party::Party;
 use crate::modules::persona::Persona;
 use crate::modules::stt::PARAKEET_ROUTE;
 use crate::modules::tts::Voice;
 use crate::modules::tts::fish::FishConfig;
 use crate::think::language::Language;
-use crate::transport::{self, Wire, trace_received};
+use crate::transport::{self, INBOX, Wire, routes_error, trace_received};
 use crate::{Error, Result};
-pub use profile::{AudioIn, AudioOut, Llm, Observer, Pipeline, Profile, Stt, Tts, Typed};
+pub use profile::{AudioIn, AudioOut, Llm, Profile, Stt, Tts};
 pub use runner::Runner;
-use wiring::TypedLines;
 
 /// How long closing the app waits for the agent's thread, so a stuck one can't keep the app open.
 const STOP_WAIT: Duration = Duration::from_secs(10);
@@ -46,13 +46,13 @@ const STOP_WAIT: Duration = Duration::from_secs(10);
 fn run(cfg: AgentConfig, shared: Arc<Shared>, events: Sender<AgentEvent>) -> Result<()> {
     let rt = tokio::runtime::Runtime::new().map_err(|e| Error::Routes(e.to_string()))?;
     // Nothing runs yet that an error would leave behind.
-    let typed_lines = TypedLines::connect(rt.handle(), cfg.profile.typed == Typed::NormalizeSpaces)?;
+    let inbox = rt.block_on(transport::publisher(INBOX)).map_err(routes_error)?;
     let persona = Persona::load(cfg.persona.as_deref(), cfg.language, &cfg.user_name);
-    let loaded = load::load(&cfg, &shared, persona, rt.handle()).inspect_err(|_| {
+    let loaded = load::load(&cfg, &shared, &persona, rt.handle()).inspect_err(|_| {
         // Parakeet may have loaded before another part failed.
         rt.block_on(Route::stop(PARAKEET_ROUTE));
     })?;
-    converse(rt.handle(), &cfg, shared, events, typed_lines, loaded)
+    converse(rt.handle(), &cfg, shared, events, inbox, persona, loaded)
 }
 
 /// Connects the loaded parts with the conversation and waits until that ends.
@@ -61,25 +61,28 @@ fn converse(
     cfg: &AgentConfig,
     shared: Arc<Shared>,
     events: Sender<AgentEvent>,
-    typed_lines: TypedLines,
+    inbox: Publisher,
+    persona: Persona,
     (parts, loading_since): (wiring::Parts, Instant),
 ) -> Result<()> {
     // Kept to cut the voice off at the end; the conversation reaches it through `pal.speech`.
     let (voice, output) = (parts.voice.clone(), shared.output.get().cloned());
     let (ended_tx, ended) = channel();
     let config = conversation::Config { language: cfg.language, barge_in: cfg.barge_in, demo: cfg.demo };
+    let party =
+        cfg.party.then(|| Party::new([persona.call_words(), persona.joke_words()].concat(), persona.silence_prompt()));
     let seen = shared.conversation.clone();
     // Before `Ready` can be sent; until Pal listens, the conversation drops what is typed.
-    *shared.typed_lines() = Some(typed_lines);
+    *shared.inbox() = Some(inbox);
     let deployed = wiring::deploy(rt, parts, move |transport| {
-        transport.prefill()?;
-        let conversation = Conversation::new(config, seen, events, transport, loading_since);
+        let conversation = Conversation::new(config, seen, events, transport, persona, party, loading_since);
+        conversation.prefill()?;
         Ok(conversation_handler(conversation, voice, output, ended_tx))
     });
     if deployed.is_ok() {
         let _ = ended.recv();
     }
-    *shared.typed_lines() = None;
+    *shared.inbox() = None;
     // Stops all parts.
     deployed.map(drop)
 }
@@ -165,13 +168,13 @@ struct Shared {
     /// The loudspeaker, if there is one.
     output: OnceLock<Arc<PlaybackState>>,
     download: downloader::Progress,
-    /// The way in for typed lines, while the routes run.
-    typed: Mutex<Option<TypedLines>>,
+    /// `[pal.inbox]` for typed lines, while the routes run.
+    inbox: Mutex<Option<Publisher>>,
 }
 
 impl Shared {
-    fn typed_lines(&self) -> std::sync::MutexGuard<'_, Option<TypedLines>> {
-        self.typed.lock().unwrap_or_else(PoisonError::into_inner)
+    fn inbox(&self) -> std::sync::MutexGuard<'_, Option<Publisher>> {
+        self.inbox.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -206,8 +209,8 @@ impl Agent {
 
     /// Answers `text` as if the user had said it; dropped until Pal listens.
     pub fn type_line(&self, text: &str) {
-        if let Some(typed) = self.shared.typed_lines().as_ref()
-            && let Err(e) = typed.send(text.into())
+        if let Some(inbox) = self.shared.inbox().as_ref()
+            && let Err(e) = inbox.blocking_send(Input::Typed(text.into()).to_message())
         {
             eprintln!("llm_pal: typed line: {e}");
         }

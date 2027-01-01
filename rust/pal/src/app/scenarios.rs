@@ -35,9 +35,9 @@ impl Room {
         let sh = shared.clone();
         let worker = std::thread::spawn(move || {
             let rt = tokio::runtime::Runtime::new().unwrap();
-            let typed_lines = wiring::TypedLines::connect(rt.handle(), false).unwrap();
+            let inbox = rt.block_on(transport::publisher(INBOX)).unwrap();
             let persona = Persona::load(None, cfg.language, &cfg.user_name);
-            let (mut parts, since) = load::load(&cfg, &sh, persona, rt.handle()).unwrap();
+            let (mut parts, since) = load::load(&cfg, &sh, &persona, rt.handle()).unwrap();
             let send = wiring::from_tts(rt.handle()).unwrap();
             parts.voice = Voice::text(move |out| {
                 send(match out {
@@ -50,7 +50,7 @@ impl Room {
             });
             parts.tts = Box::new(Speech::new(parts.voice.clone(), cfg.language));
             parts.audio_out = Box::new(Speaker::new(playback));
-            let ended = converse(rt.handle(), &cfg, sh, tx, typed_lines, (parts, since));
+            let ended = converse(rt.handle(), &cfg, sh, tx, inbox, persona, (parts, since));
             assert!(matches!(ended, Err(Error::Stopped) | Ok(())), "{ended:?}");
         });
         let device = move || {
@@ -68,7 +68,7 @@ impl Room {
     }
 
     fn mic(&self, event: audio_in::Out) {
-        self.agent.shared.typed_lines().as_ref().unwrap().to.blocking_send(Input::Event(event).to_message()).unwrap();
+        self.agent.shared.inbox().as_ref().unwrap().blocking_send(Input::Event(event).to_message()).unwrap();
     }
 
     fn segment(&self, during_output: bool) {

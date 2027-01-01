@@ -1,6 +1,11 @@
 # Architecture
 
-Pal is one process made of modules. Each module has **one input type, one output type and one handler**. mq-bridge carries the messages between them. Where a module's output goes is decided in [`app/wiring.rs`](rust/pal/src/app/wiring.rs), where the conversation's requests go in [`transport.rs`](rust/pal/src/transport.rs).
+Pal is one process made of modules. There are two kinds:
+
+- **Modules with a route** work at the same time as the others, or wait for a device, a model or a server: `audio_in`, `stt`, `llm`, `tts`, `audio_out`. Each has one input type, one output type and one handler on a thread of its own. mq-bridge carries the messages between them.
+- **Modules that are called** only compute and never wait: `memory`, `persona`, `party`. The conversation owns them and calls their methods.
+
+Where a module's output goes is decided in [`app/wiring.rs`](rust/pal/src/app/wiring.rs), where the conversation's requests go in [`transport.rs`](rust/pal/src/transport.rs).
 
 ## The way of a reply
 
@@ -9,23 +14,19 @@ flowchart LR
   UI[Godot or another host] -->|typed line| C[conversation]
   AI[audio_in] -->|speech events| C
   C <-->|sound, text| STT[stt]
-  C -->|request| PL[pipeline]
-  PL <-->|1. last turns| M[memory]
-  PL <-->|2. character| P[persona]
-  PL -->|3. prompt| L[llm]
-  PL -->|or a fixed reply| T[tts]
+  C -->|prompt| L[llm]
+  C -->|or a fixed reply| T[tts]
   L -->|tokens| T
   T -->|sound| AO[audio_out]
   AO -->|sentence started, ended| C
   C -->|what to show| UI
-  C -.->|what happened| O[observers]
 ~~~
 
-The conversation is an event-driven state machine. What comes after its request is decided in one module, `pipeline`: it asks `memory`, then `persona`, which either has a fixed reply or a prompt for `llm`. Tokens and sound go straight from module to module. Not drawn:
+The conversation is an event-driven state machine. The steps to a reply are in one file, [`conversation/ask.rs`](rust/pal/src/conversation/ask.rs): the last turns from `memory`, then `persona`, which has either a fixed reply for `tts` or a prompt for `llm`. Tokens and sound go straight from module to module. Not drawn:
 
 - the conversation's controls: hold, release and stop for `tts`, pause, resume and stop for `audio_out`, "Pal speaks" for `audio_in`
 - the reports of the modules to the conversation
-- two optional modules: `party` sits between `stt` and the conversation, `normalize_spaces` between a typed line and the conversation
+- `memory`, `persona` and `party`, which are part of the conversation
 
 The diagram at the top of `app/wiring.rs` shows every topic and route. [Messages](docs/events.md) lists what travels there.
 
@@ -37,34 +38,30 @@ The diagram at the top of `app/wiring.rs` shows every topic and route. [Messages
 | `audio_in` | Microphone → speech events with their sound | `Microphone`, `Nothing`; `Wav` in tests |
 | `stt` | Sound → text | `Parakeet`, `Scripted` |
 | `party` | Party mode: is a line meant for Pal, has the room gone quiet | `Party`, only in party mode |
-| `pipeline` | The steps to a reply, in order | `Standard`, `Plain` without a character |
-| `memory` | Adds the last turns to a request | `History` |
+| `memory` | Keeps the last turns | `History` |
 | `persona` | Answers with a fixed reply, or makes the prompt with the character | `Persona` |
 | `llm` | Prompt → tokens | `Brain` (local model, server or both), `Scripted` |
 | `tts` | Tokens → sentences → sound | `Speech` with Pocket TTS, Fish Audio or no sound |
 | `audio_out` | Plays sound and reports what is really heard | `Speaker`, `Capture` |
-| `statistics` | An observer: counts replies and how they ended | `Statistics`, off in the app |
-| `normalize_spaces` | Tidies typed lines. The smallest module, as an example | `NormalizeSpaces`, off in the app |
 
-All but `conversation` are in `modules/`, one folder each. `modules/template/` is the empty one, to copy for a new module. The conversation is the control center, not a module: it reads one topic, `pal.inbox`, and sends to the others.
+All but `conversation` are in `modules/`, one folder each. `modules/template/` is the empty one, to copy for a new module with a route. The conversation is the control center, not a module: it reads one topic, `pal.inbox`, and sends to the others.
 
-## Commands, facts, streams
+## Commands, reports, streams
 
 | Kind | Example | Receiver |
 |---|---|---|
-| Command: do this | `Request`, `Stop` | Exactly one |
-| Fact: this happened | `ReplyStarted`, `Interrupted` | None, one or many observers |
+| Command: do this | `Reply`, `Stop` | Exactly one |
+| Report: this happened | `Transcribed`, `Said` | The conversation |
 | Stream | Tokens, sound | The next module, without a detour |
-
-A module whose answer matters is a step in `pipeline`. A module that only listens in, such as a log or statistics, is an observer: it can't change, delay or break a reply, and may miss facts if it is too slow.
 
 ## Rules
 
-1. **One in, one out.** A module implements `Module` with `In`, `Out` and `handle`. It handles one input at a time.
-2. **Modules don't know each other**, and they contain no routing. They use only the module interface and the shared message types. The exception is `pipeline`: its job is the order of the steps, so it knows their messages.
-3. **Modules are connected in one place**, `app/wiring.rs`. It has one `match` per module over its `Out`, so the compiler finds a variant without a receiver. Each command has exactly one receiver.
+1. **One in, one out.** A module with a route implements `Module` with `In`, `Out` and `handle`. It handles one input at a time.
+2. **Modules don't know each other**, and they contain no routing. They use only the module interface and the shared message types.
+3. **Routes are connected in one place**, `app/wiring.rs`. It has one `match` per module over its `Out`, so the compiler finds a variant without a receiver. Each command has exactly one receiver.
 4. **Only the conversation decides about turns.** The modules do their work and report.
-5. **Every turn ends once**: its reply is complete and begins to be heard, or it is interrupted, dropped or failed.
+5. **A queue needs a reason.** A module gets a route only if it waits or works at the same time as the others. Otherwise a method call is simpler and faster.
+6. **Every turn ends once**: its reply is complete and begins to be heard, or it is interrupted, dropped or failed.
 
 ## Audio
 
@@ -90,7 +87,7 @@ rust/pal/src/
   conversation/   the control center: one file per part of a turn
   modules/        one folder per module: messages, wire format, implementations, tests
   transport.rs    the conversation's way to the modules, the topics
-  transport/      the shared message types, facts for observers
+  transport/      the shared message types
   think/          texts and word lists per language
   godot.rs        the Godot frontend, optional
   platform/       differences between Android and desktop

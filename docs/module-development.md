@@ -2,6 +2,12 @@
 
 [Architecture](../ARCHITECTURE.md) · [Messages](events.md) · [Testing](verification.md)
 
+## Does it need a route?
+
+Only if it waits for something, such as a device, a model, a server or a database, or works at the same time as the others. Then it gets the interface below, a topic and a thread of its own.
+
+A module that only computes is a struct with methods, which the conversation owns and calls. [`modules/memory/`](../rust/pal/src/modules/memory/history.rs) is the smallest example. Rules for it: no waiting, no I/O, the time as an argument.
+
 ## The interface
 
 From [`modules/mod.rs`](../rust/pal/src/modules/mod.rs):
@@ -19,7 +25,7 @@ pub trait Module: Send + 'static {
 }
 ~~~
 
-`Context` offers `cx.send(out)`, `cx.now()` and `cx.cancelled()`. Ticks come only to modules with a ticker in the wiring: `audio_in` (every 10 ms), `audio_out` and `party`.
+`Context` offers `cx.send(out)`, `cx.now()` and `cx.cancelled()`. Ticks come only to modules with a ticker in the wiring: `audio_in` (every 10 ms) and `audio_out`.
 
 ## The template
 
@@ -38,8 +44,6 @@ impl Module for Template {
 }
 ~~~
 
-[`modules/normalize_spaces/`](../rust/pal/src/modules/normalize_spaces/mod.rs) shows a finished small module, connected in the app.
-
 | File | Holds |
 |---|---|
 | `mod.rs` | `In`, `Out` and what the module does |
@@ -56,11 +60,7 @@ impl Module for Template {
 5. In `app/wiring.rs`, add its route, who gets its output, and its place in the diagram.
 6. Add its messages to the [message tables](events.md).
 
-**A step on the way to a reply**, such as a lookup, also gets a variant for its result in `pipeline::In`, one for its input in `pipeline::Out`, and its place in the `match` of [`modules/pipeline/`](../rust/pal/src/modules/pipeline/mod.rs). The conversation stays as it is.
-
-**A module that only listens in** is an observer and needs less: copy [`modules/statistics/`](../rust/pal/src/modules/statistics/mod.rs), name it in `modules/mod.rs`, and add a line in `app/profile.rs` and one in `app/load.rs`. Queue, route and stopping follow from the profile.
-
-A module on the way between two others leaves both unchanged. The test `the_profile_puts_a_module_on_the_way_of_typed_lines` in `app/tests.rs` shows it: with `normalize_spaces` in the profile, `"Was   ist  das?"` reaches the conversation as `"Was ist das?"`, without it unchanged.
+**A step on the way to a reply** has its place in [`conversation/ask.rs`](../rust/pal/src/conversation/ask.rs). One that only computes is one more call there. One that waits, such as a lookup in a database or on the web, needs a route: the conversation asks it over its topic and goes on once the answer arrives as an `Input`, as it does with `stt` ([`conversation/transcript.rs`](../rust/pal/src/conversation/transcript.rs)).
 
 Another implementation of an existing module needs only its file, a variant in `app/profile.rs` and its line in `app/load.rs`.
 

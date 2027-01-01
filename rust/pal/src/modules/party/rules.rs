@@ -20,14 +20,15 @@ pub struct Party {
     silence_prompt: String,
     /// Transcripts not meant for Pal since he last spoke.
     talk: VecDeque<String>,
-    pub(super) last_speech: Instant,
+    last_speech: Instant,
     /// When Pal's last reply, a question, ended.
     question: Option<Instant>,
     /// The voice of that reply has stopped; a later stop belongs to another reply.
     voice_over: bool,
     /// The current speech began in time to answer that question.
     answering: bool,
-    pub(super) hearing: bool,
+    /// Whether someone speaks.
+    hearing: bool,
     speaking: bool,
 }
 
@@ -47,20 +48,33 @@ impl Party {
         }
     }
 
+    /// A transcript arrived: true if it is for Pal, also if it has no words.
+    pub fn heard(&mut self, text: &str, now: Instant) -> bool {
+        let for_pal = text.is_empty() || self.addressed(text);
+        if !for_pal {
+            self.last_speech = now;
+        }
+        for_pal
+    }
+
+    pub fn hearing(&mut self, active: bool) {
+        self.hearing = active;
+    }
+
     /// True if `text` is meant for Pal: it names him, or answers his question.
-    pub(super) fn addressed(&self, text: &str) -> bool {
+    fn addressed(&self, text: &str) -> bool {
         self.called(text) || self.answering
     }
 
     /// Pal's reply is complete. If its voice has already stopped, the time to answer starts now.
-    pub(super) fn replied(&mut self, question: bool, voice_active: bool, now: Instant) {
+    pub fn replied(&mut self, question: bool, voice_active: bool, now: Instant) {
         self.question = question.then_some(now);
         self.voice_over = !voice_active;
         self.answering = false;
     }
 
-    /// Once Pal's voice has stopped, the time to answer his question starts, once per question.
-    pub(super) fn voice(&mut self, active: bool, now: Instant) {
+    /// Whether Pal's voice is heard. Once it has stopped, the time to answer his question starts, once per question.
+    pub fn voice(&mut self, active: bool, now: Instant) {
         self.speaking = active;
         if !active && let Some(at) = self.question.as_mut().filter(|_| !self.voice_over) {
             *at = now;
@@ -69,18 +83,19 @@ impl Party {
     }
 
     /// True if `text` names Pal or asks for a joke.
-    pub(super) fn called(&self, text: &str) -> bool {
+    fn called(&self, text: &str) -> bool {
         tokens(text).iter().any(|w| self.call_words.contains(w))
     }
 
     /// Someone began to speak at `began`; the silence starts again after it.
-    pub(super) fn speech(&mut self, began: Instant) {
+    pub fn speech(&mut self, began: Instant) {
         self.last_speech = self.last_speech.max(began);
         self.answering = self.voice_over
             && self.question.is_some_and(|at| (ECHO_TAIL..ANSWER_WINDOW).contains(&began.duration_since(at)));
     }
 
-    pub(super) fn overhear(&mut self, text: String, now: Instant) {
+    /// A line that wasn't for Pal is over: it belongs to the talk.
+    pub fn overhear(&mut self, text: String, now: Instant) {
         self.question = None;
         self.answering = false;
         self.talk.push_back(text);
@@ -91,13 +106,20 @@ impl Party {
     }
 
     /// Pal answered someone; the talk before it needs no remark.
-    pub(super) fn forget(&mut self) {
+    pub fn forget(&mut self) {
         self.talk.clear();
+    }
+
+    /// The talk a remark is due on, and the model's prompt for it, once the room is quiet.
+    pub fn remark(&mut self, now: Instant) -> Option<(Vec<String>, String)> {
+        let talk = self.quiet(now)?;
+        let prompt = self.prompt(&talk);
+        Some((talk, prompt))
     }
 
     /// The talk since Pal last spoke, once the room has been quiet for [`SILENCE`] after it. If Pal can't answer
     /// just then, it is given again after as long.
-    pub(super) fn quiet(&mut self, now: Instant) -> Option<Vec<String>> {
+    fn quiet(&mut self, now: Instant) -> Option<Vec<String>> {
         if self.talk.is_empty() || self.hearing || self.speaking || now.duration_since(self.last_speech) < SILENCE {
             return None;
         }
@@ -105,8 +127,7 @@ impl Party {
         Some(self.talk.iter().cloned().collect())
     }
 
-    /// The model's prompt for a remark on `talk`.
-    pub(super) fn prompt(&self, talk: &[String]) -> String {
+    fn prompt(&self, talk: &[String]) -> String {
         let quoted: Vec<String> = talk.iter().map(|line| format!("\"{line}\"")).collect();
         self.silence_prompt.replace("{talk}", &quoted.join(" "))
     }
@@ -118,6 +139,29 @@ mod tests {
 
     fn party() -> Party {
         Party::new(["kitt", "kit", "witz"].map(String::from).to_vec(), "Say something about {talk}.")
+    }
+
+    #[test]
+    fn a_new_transcript_starts_the_silence_again_before_it_counts_as_talk() {
+        let mut party = party();
+        let begin = Instant::now();
+        let late = begin + Duration::from_secs(60);
+        party.overhear("Prost!".into(), begin);
+        assert!(!party.heard("Das Essen ist gut.", late));
+        assert_eq!(party.remark(late), None);
+        assert!(party.heard("", late), "nobody has to decide about a transcript without words");
+    }
+
+    #[test]
+    fn an_answer_counts_from_when_it_began_not_from_when_it_was_reported() {
+        for (ms_ago, for_pal) in [(1000, true), (0, false)] {
+            let mut party = party();
+            let begin = Instant::now();
+            let late = begin + Duration::from_millis(8500);
+            party.replied(true, false, begin);
+            party.speech(late - Duration::from_millis(ms_ago));
+            assert_eq!(party.heard("Ja, gerne.", late), for_pal, "{ms_ago} ms ago");
+        }
     }
 
     #[test]

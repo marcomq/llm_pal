@@ -22,16 +22,6 @@ pub enum Input {
         id: u64,
         text: std::result::Result<String, String>,
     },
-    /// The same for speech that party mode took for room talk.
-    Overheard {
-        id: u64,
-        text: String,
-    },
-    /// Party mode: the room went quiet after this talk; `prompt` asks the model for a remark.
-    Quiet {
-        talk: Vec<String>,
-        prompt: String,
-    },
     /// A line the user typed instead of saying it.
     Typed(String),
 }
@@ -183,8 +173,6 @@ mod tests {
             Input::Event(Event::Hearing(false)),
             Input::Transcribed { id: 3, text: Ok("Hallo.".into()) },
             Input::Transcribed { id: 3, text: Err("gone".into()) },
-            Input::Overheard { id: 3, text: "Prost!".into() },
-            Input::Quiet { talk: vec!["Prost!".into()], prompt: "Sag was.".into() },
             Input::Spoken(Spoken::Prefilled),
             Input::Spoken(Spoken::Audible { turn: turn(), sentence: 5, at: None }),
             Input::Spoken(Spoken::Unvoiced { turn: turn(), sentence: 6, error: "no voice".into() }),

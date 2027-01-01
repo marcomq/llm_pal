@@ -18,26 +18,15 @@ use tokio::runtime::Runtime;
 use super::input::Report;
 use super::tests::take_turn;
 use super::*;
-use crate::app::wiring::{Steps, conductor, impersonator, rememberer, replier, transcriber};
+use crate::app::wiring::{replier, transcriber};
 use crate::modules::audio_in::{self, event::Features};
 use crate::modules::llm::{self, Brain, Llm, Model};
-use crate::modules::memory::History;
 use crate::modules::persona::{DEFAULT_NAME, Persona};
-use crate::modules::pipeline::Standard;
 use crate::modules::stt::{self, PARAKEET_ROUTE, Parakeet, Stt};
 use crate::modules::tts;
-use crate::transport::{self, End, LLM_IN, MEMORY, Observers, PERSONA, PIPELINE, SPEECH, STT, Token, Wire};
+use crate::transport::{self, End, LLM_IN, SPEECH, STT, Token, Wire};
 
-const ROUTES: [&str; 8] = [
-    "perf_conversation",
-    "perf_stt",
-    "perf_llm",
-    "perf_voice",
-    "perf_memory",
-    "perf_persona",
-    "perf_pipeline",
-    PARAKEET_ROUTE,
-];
+const ROUTES: [&str; 5] = ["perf_conversation", "perf_stt", "perf_llm", "perf_voice", PARAKEET_ROUTE];
 const LANG: Language = Language::German;
 const QUESTION: &str = "Erzähl mir etwas über Vulkane in Island.";
 
@@ -71,7 +60,7 @@ impl Pal {
         let stt = stt(rt);
         let publisher = || rt.block_on(Publisher::new(transport::inbox())).unwrap();
         let (inbox, to_inbox) = (publisher(), publisher());
-        let stt = ThreadedHandler::new(transcriber(stt, Arc::new(publisher()), None));
+        let stt = ThreadedHandler::new(transcriber(stt, Arc::new(publisher())));
         let report: Report = Arc::new(move |s: Spoken| drop(rt.block_on(to_inbox.send(Input::Spoken(s).to_message()))));
 
         let (asked_tx, asked) = channel();
@@ -104,25 +93,13 @@ impl Pal {
             Ok(Handled::Ack)
         });
         let llm_cancel = llm.cancel_handle();
-        let to = |topic| rt.block_on(transport::publisher(topic)).unwrap();
-        let memory = ThreadedHandler::new(rememberer(Box::new(History::default()), to(PIPELINE), report.clone()));
-        let persona = Persona::kitt(LANG, DEFAULT_NAME);
-        let persona = ThreadedHandler::new(impersonator(persona, to(PIPELINE), report.clone()));
-        let steps = rt.block_on(Steps::connect()).unwrap();
-        let pipeline = ThreadedHandler::new(conductor(Box::new(Standard), steps, report));
-        let cancels = vec![
-            pipeline.cancel_handle(),
-            memory.cancel_handle(),
-            persona.cancel_handle(),
-            llm.cancel_handle(),
-            voice.cancel_handle(),
-        ];
+        let cancels = vec![llm.cancel_handle(), voice.cancel_handle()];
 
         let cfg = Config { language: LANG, barge_in: false, demo: false };
         let (events_tx, events) = channel();
-        let transport =
-            rt.block_on(Transport::connect(rt.handle().clone(), cancels, false, Observers::new([]))).unwrap();
-        let mut c = Conversation::new(cfg, Arc::default(), events_tx, transport, Instant::now());
+        let transport = rt.block_on(Transport::connect(rt.handle().clone(), cancels)).unwrap();
+        let persona = Persona::kitt(LANG, DEFAULT_NAME);
+        let mut c = Conversation::new(cfg, Arc::default(), events_tx, transport, persona, None, Instant::now());
         c.phase = Phase::Listening;
         let (prefilled_tx, prefilled) = channel();
         let conversation = move |msg: CanonicalMessage, _: &HandlerContext| {
@@ -139,10 +116,7 @@ impl Pal {
             Route::new(transport::inbox(), Endpoint::null()).with_handler(conversation).deploy(ROUTES[0]).await?;
             Route::new(topic(STT), Endpoint::null()).with_handler(stt).deploy(ROUTES[1]).await?;
             Route::new(topic(LLM_IN), Endpoint::null()).with_handler(llm).deploy(ROUTES[2]).await?;
-            Route::new(topic(SPEECH), Endpoint::null()).with_handler(voice).deploy(ROUTES[3]).await?;
-            Route::new(topic(MEMORY), Endpoint::null()).with_handler(memory).deploy(ROUTES[4]).await?;
-            Route::new(topic(PERSONA), Endpoint::null()).with_handler(persona).deploy(ROUTES[5]).await?;
-            Route::new(topic(PIPELINE), Endpoint::null()).with_handler(pipeline).deploy(ROUTES[6]).await
+            Route::new(topic(SPEECH), Endpoint::null()).with_handler(voice).deploy(ROUTES[3]).await
         });
         deployed.unwrap();
         Self { rt, inbox, speech, prefilled, events, asked, llm: llm_cancel, over: RefCell::default(), _turn: turn }

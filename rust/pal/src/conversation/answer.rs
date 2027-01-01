@@ -7,9 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use super::barge_in::only_listens;
 use super::{AgentEvent, Conversation, Phase};
 use crate::modules::audio_in::event::Segment;
-use crate::modules::party;
 use crate::think::prosody_tags;
-use crate::transport::ReplyEnd;
 
 impl Conversation {
     /// The words of the speech; `None` if nothing was understood, or if the user only listens to Pal's voice. After a
@@ -53,7 +51,10 @@ impl Conversation {
             if early {
                 self.tags = tags_before;
             } else {
-                self.tell_party(party::In::Overheard { text });
+                let now = self.now();
+                if let Some(party) = &mut self.party {
+                    party.overhear(text, now);
+                }
                 self.send(AgentEvent::Heard(line));
                 self.trace("not answered: room talk");
                 self.resume_barged("voice goes on: room talk");
@@ -78,7 +79,7 @@ impl Conversation {
         }
         let mut replying = false;
         match phase {
-            Phase::Replying(t) if t.held => drop(self.drop_turn(t, ReplyEnd::Dropped)),
+            Phase::Replying(t) if t.held => drop(self.drop_turn(t)),
             // Kept as said so far; `interrupt_last_reply` cuts it to what was heard.
             Phase::Replying(t) => {
                 self.transport.cancel(&t.id);

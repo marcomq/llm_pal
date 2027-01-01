@@ -4,7 +4,6 @@
 //!
 //! A failure is shrunk to a few steps, printed, and kept in `proptest-regressions/`, which belongs into git.
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
@@ -15,10 +14,8 @@ use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state
 use super::tests::{Topics, pal_in, topics};
 use super::*;
 use crate::modules::audio_in::event::Features;
-use crate::modules::memory::History;
-use crate::modules::party::Party;
-use crate::modules::{Context, Module, audio_out, memory, party, pipeline, stt, tts};
-use crate::transport::{Fact, Request, Turns, Wire};
+use crate::modules::{audio_out, llm, stt, tts};
+use crate::transport::Wire;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
@@ -153,13 +150,10 @@ struct Reply {
     begun: bool,
 }
 
-/// The conversation and everything around it: the real memory and party mode, and `pal_persona`, `pal_llm`, `pal_speak` and
-/// the playback as they answer its messages.
+/// The conversation and everything around it: `pal_stt`, `pal_llm`, `pal_speak` and the playback as they answer its messages.
 struct Room {
     c: Conversation,
     events: Receiver<AgentEvent>,
-    memory: History,
-    party: Option<Party>,
     mic: Mic,
     during_output: bool,
     replies: VecDeque<Reply>,
@@ -182,9 +176,6 @@ struct Room {
     /// How many sentences of each turn the conversation knows as heard.
     heard: HashMap<String, usize>,
     started: usize,
-    /// The last fact's number, and the reply that runs as an observer knows it.
-    facts: u64,
-    runs: Option<u64>,
     /// `TurnDone` and `ReplyFailed` so far. `TurnDone` reports a reply's timing: an `Interrupted` may still follow it.
     outcomes: usize,
     told: HashSet<String>,
@@ -202,12 +193,9 @@ impl Room {
         let t = topics();
         let (mut c, events) = pal_in(&t, mode == Mode::BargeIn, mode == Mode::Party);
         c.cfg.demo = mode == Mode::Demo;
-        let words = ["kitt", "witz"].map(String::from).to_vec();
         Self {
             c,
             events,
-            memory: History::default(),
-            party: (mode == Mode::Party).then(|| Party::new(words, "Sag was zu {talk}")),
             mic: Mic::Quiet,
             during_output: false,
             replies: VecDeque::new(),
@@ -223,8 +211,6 @@ impl Room {
             over: HashSet::new(),
             heard: HashMap::new(),
             started: 0,
-            facts: 0,
-            runs: None,
             outcomes: 0,
             told: HashSet::new(),
             t,
@@ -253,8 +239,6 @@ impl Room {
             Step::Wait(ms) => {
                 self.t.wait(Duration::from_millis(ms));
                 self.input(Input::Tick);
-                let room = self.in_party(|party, cx| party.tick(cx));
-                room.into_iter().for_each(|input| self.input(input));
             }
         }
     }
@@ -276,32 +260,15 @@ impl Room {
 
     fn transcribe(&mut self) {
         let Some((id, text)) = self.transcripts.pop_front() else { return };
-        if self.party.is_none() {
-            return self.input(Input::Transcribed { id, text: Ok(text) });
-        }
-        let heard = self.in_party(|party, cx| party.handle(party::In::Heard { id, text }, cx));
-        heard.into_iter().for_each(|input| self.input(input));
-    }
-
-    /// What party mode tells the conversation, wired as in `app/wiring.rs`.
-    fn in_party(&mut self, act: impl FnOnce(&mut Party, &Context<party::Out>) -> Result<()>) -> Vec<Input> {
-        let Some(party) = &mut self.party else { return Vec::new() };
-        let out = RefCell::new(Vec::new());
-        let send = |o| {
-            out.borrow_mut().push(match o {
-                party::Out::ForPal { id, text } => Input::Transcribed { id, text: Ok(text) },
-                party::Out::Overheard { id, text } => Input::Overheard { id, text },
-                party::Out::Quiet { talk, prompt } => Input::Quiet { talk, prompt },
-            });
-            Ok(())
-        };
-        act(party, &Context::new(self.t.now(), &send)).unwrap();
-        out.into_inner()
+        self.input(Input::Transcribed { id, text: Ok(text) });
     }
 
     /// Gives the conversation one input, passes on what it sends and checks what it shows.
     fn input(&mut self, input: Input) {
         self.c.hearing = self.mic != Mic::Quiet;
+        if let Some(party) = &mut self.c.party {
+            party.hearing(self.c.hearing);
+        }
         self.c.sent_at = self.t.now();
         // After a transcript, inputs that waited are handled too: what they led to can't be told apart any more.
         self.caught_up = self.c.waiting.is_empty();
@@ -314,7 +281,6 @@ impl Room {
         let stopped = self.take_speech();
         self.take_requests();
         self.check_events(stopped);
-        self.check_facts();
         if self.c.waiting.is_empty() {
             self.over.extend(self.ended.drain(..));
         }
@@ -361,19 +327,13 @@ impl Room {
     }
 
     fn take_requests(&mut self) {
-        while let Some(msg) = self.t.party.next() {
-            let input = party::In::from_message(&msg).unwrap();
-            let out = self.in_party(|party, cx| party.handle(input, cx));
-            assert!(out.is_empty(), "only a transcript or a tick is answered");
-        }
-        while let Some(msg) = self.t.pipeline.next() {
-            let Some((request, _)) = self.in_memory(pipeline::In::from_message(&msg).unwrap()) else { continue };
-            match request {
-                Request::Prefill | Request::ReadAhead { .. } => self.reports.push_back(Spoken::Prefilled),
-                Request::Reply { turn, said, .. } => {
+        while let Some(msg) = self.t.llm.next() {
+            match llm::In::from_message(&msg).unwrap() {
+                llm::In::Prefill { .. } | llm::In::ReadAhead { .. } => self.reports.push_back(Spoken::Prefilled),
+                llm::In::Reply { turn, messages } => {
                     self.started += 1;
-                    // A fixed reply, the same each time.
-                    let left = if said.iter().any(|s| s.contains("Witz")) {
+                    // As short as a fixed reply, and the same each time.
+                    let left = if messages.last().is_some_and(|line| line.content.contains("Witz")) {
                         ["Ein Witz.".to_string()].into()
                     } else {
                         (1..=2).map(|n| format!("{turn}: Satz {n}.")).collect()
@@ -382,24 +342,6 @@ impl Room {
                 }
             }
         }
-    }
-
-    /// The first step of the pipeline, which is always the memory.
-    fn in_memory(&mut self, input: pipeline::In) -> Option<(Request, Turns)> {
-        let step = RefCell::new(None);
-        let first = |out| {
-            *step.borrow_mut() = Some(out);
-            Ok(())
-        };
-        pipeline::Standard.handle(input, &Context::new(self.t.now(), &first)).unwrap();
-        let Some(pipeline::Out::Memory(input)) = step.into_inner() else { panic!("the memory comes first") };
-        let out = RefCell::new(None);
-        let send = |memory::Out::Request { request, history }| {
-            *out.borrow_mut() = Some((request, history));
-            Ok(())
-        };
-        self.memory.handle(input, &Context::new(self.t.now(), &send)).unwrap();
-        out.into_inner()
     }
 
     fn check_events(&mut self, stopped: Option<String>) {
@@ -433,32 +375,10 @@ impl Room {
         assert!(self.outcomes <= self.started, "{} outcomes of {} turns", self.outcomes, self.started);
     }
 
-    /// Each reply starts and ends once, one after the other, and no fact is missing.
-    fn check_facts(&mut self) {
-        for Fact { number, what, .. } in self.t.facts() {
-            assert_eq!(number, self.facts + 1);
-            self.facts = number;
-            match what {
-                Happened::ReplyStarted { turn } => {
-                    assert_eq!(self.runs.replace(turn), None, "{turn} started before the one before ended");
-                }
-                Happened::ReplyEnded { turn, .. } => assert_eq!(self.runs.take(), Some(turn), "{turn} doesn't run"),
-                _ => {}
-            }
-        }
-        let runs = match &self.c.phase {
-            Phase::Replying(_) => true,
-            Phase::Transcribing(speech) => speech.turn().is_some(),
-            _ => false,
-        };
-        assert_eq!(self.runs.is_some(), runs, "an observer thinks otherwise");
-    }
-
     /// How many sentences of `turn` the history holds.
-    fn kept_of(&mut self, turn: &str) -> usize {
+    fn kept_of(&self, turn: &str) -> usize {
         let sentence = format!("{turn}: ");
-        let (_, history) = self.in_memory(pipeline::In::Request(Request::Prefill)).expect("a request goes on");
-        history.iter().map(|(_, reply)| reply.matches(&sentence).count()).sum()
+        self.c.memory.turns().iter().map(|(_, reply)| reply.matches(&sentence).count()).sum()
     }
 
     fn say(&mut self, turn: &str, text: String) {

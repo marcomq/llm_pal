@@ -2,22 +2,17 @@
 
 [Architecture](../ARCHITECTURE.md) · [Write a module](module-development.md)
 
-`AgentConfig` in [`app.rs`](../rust/pal/src/app.rs) holds everything a run needs. Its `profile` names the implementations, where there is a choice (`memory` and `persona` have one each), and the observers ([`app/profile.rs`](../rust/pal/src/app/profile.rs)):
+`AgentConfig` in [`app.rs`](../rust/pal/src/app.rs) holds everything a run needs. Its `profile` names the implementations, where there is a choice (`memory`, `persona` and `party` have one each) ([`app/profile.rs`](../rust/pal/src/app/profile.rs)):
 
 | Field | Choices | `Profile::voice` | `Profile::text` |
 |---|---|---|---|
-| `typed` | `Direct`, `NormalizeSpaces` | `Direct` | `Direct` |
 | `audio_in` | `Microphone`, `None` | `Microphone` | `None` |
 | `stt` | `Parakeet`, `Scripted(answers)`, `None` | `Parakeet` | `None` |
-| `pipeline` | `Standard`, `Plain` | `Standard` | `Standard` |
 | `llm` | `Model`, `Scripted(replies)` | as given | as given |
 | `tts` | `Pocket`, `Text` | `Pocket` | `Text` |
 | `audio_out` | `Speaker`, `Capture` | `Speaker` | `Capture` |
-| `observers` | any of `Statistics` | none | none |
 
 - `Text` splits a reply into sentences without making sound. `Capture` plays nothing and reports each sentence as started and ended, without a time at which it was audible. It keeps the sound only for a test that asked for it with `heard()`.
-- `Plain` leaves the character out: the model gets only what was said. No greeting, no fixed replies.
-- `Statistics` logs one line when a run ends. To switch it on: `cfg.profile.observers.push(Observer::Statistics)`.
 - Refused before anything loads: the microphone without the speaker, as they share the device, and the microphone without speech recognition.
 
 The other fields choose within an implementation:
@@ -26,7 +21,7 @@ The other fields choose within an implementation:
 |---|---|
 | `remote`, `fallback` | A server answers instead of the local model. With `fallback`, the local model takes over if the server fails before any text |
 | `fish` | Fish Audio speaks, with Pocket TTS as its fallback |
-| `party` | Adds the module `party` |
+| `party` | Party mode: the conversation gets the module `party` |
 | `barge_in`, `demo` | Whether speech over Pal's voice stops it, or is ignored until the reply has ended |
 | `persona`, `voice`, `stt_model`, `llm_model` | Files in the model folder |
 

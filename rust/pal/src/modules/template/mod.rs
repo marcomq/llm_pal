@@ -1,5 +1,6 @@
 //! The empty module, to copy for a new one. It passes its input on unchanged and belongs to no app; only the tests
-//! compile it. `normalize_spaces/` is the same with a job and a place in the app.
+//! compile it. Only work that waits for a device, a model, a server or a database needs a route, and so this template; a
+//! module that only computes is a struct with methods, as `memory/` is.
 //!
 //! 1. Copy this folder and rename `Template`. In `mod.rs`: what goes in, what comes out, what happens in between.
 //!    `wire.rs`: the input as a message. `tests.rs`: inputs and the outputs they give.
@@ -8,9 +9,6 @@
 //! 4. `app/profile.rs` and `app/load.rs`: when it runs, and what it is made with.
 //! 5. `app/wiring.rs`: its route, who gets its output, and its place in the diagram.
 //! 6. `docs/events.md`: its messages.
-//!
-//! A step on the way to a reply also gets its place in `modules/pipeline/`. One that only listens in is simpler: copy
-//! `statistics/`, with a line each in `modules/mod.rs`, `app/profile.rs` and `app/load.rs`.
 
 mod tests;
 mod wire;

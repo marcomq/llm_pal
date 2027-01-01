@@ -10,7 +10,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mq_bridge::{CanonicalMessage, StreamEnd, StreamToken};
 
-use super::Key;
 use crate::Error;
 
 /// mq-bridge's key for the id a message belongs to; here always the turn.
@@ -131,32 +130,6 @@ impl Message {
 
 /// The user's lines and Pal's replies, oldest first.
 pub type Turns = Vec<(String, String)>;
-
-/// What the conversation wants from the reply side; `memory` and `persona` add their part on the way to the model.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum Request {
-    /// Read the conversation so far, so the next reply comes sooner; no reply.
-    Prefill,
-    /// The same while the user goes on with the line of the dropped `turn`, until `id` is cancelled.
-    ReadAhead { id: String, turn: String, text: String, line: String },
-    /// Answer `line`. `said` are its words without tags, or the lines of the room's talk.
-    Reply { turn: String, said: Vec<String>, line: String },
-}
-
-impl Request {
-    /// By which it is cancelled.
-    pub fn id(&self) -> Option<&str> {
-        match self {
-            Self::Prefill => None,
-            Self::ReadAhead { id, .. } => Some(id),
-            Self::Reply { turn, .. } => Some(turn),
-        }
-    }
-
-    pub(crate) fn key(&self) -> Key {
-        self.id().map_or(Key::None, |id| Key::Cancellable(id.into()))
-    }
-}
 
 /// What a ticker sends: `Input::Tick` as JSON.
 pub(crate) const TICK: &str = r#""Tick""#;
